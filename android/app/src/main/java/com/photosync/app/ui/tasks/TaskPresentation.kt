@@ -100,6 +100,15 @@ object TaskPresentation {
 
     fun displayName(path: String): String = path.substringAfterLast('/').ifBlank { path }
 
+    /** 最近活动标题：完整文件名；重命名显示「旧名 → 新名」。 */
+    fun recentFileName(task: LocalSyncTask): String {
+        val oldPath = task.oldLocalRelativePath
+        if (task.type == SyncTaskType.RENAME && !oldPath.isNullOrBlank()) {
+            return "${displayName(oldPath)} → ${displayName(task.remoteRelativePath)}"
+        }
+        return displayName(task.remoteRelativePath)
+    }
+
     /** 任务标题：重命名显示「旧名 → 新名」，其余类型显示文件名。 */
     fun taskTitle(task: LocalSyncTask): String {
         val oldPath = task.oldLocalRelativePath

@@ -108,6 +108,10 @@ interface LocalSyncTaskDao {
     )
     fun observeStats(spaceId: String): Flow<SyncTaskStats>
 
+    /** 首页同步按钮：全部空间当前失败任务数，用于判断是否显示错误图标。 */
+    @Query("SELECT COUNT(*) FROM local_sync_tasks WHERE state = 'FAILED'")
+    fun observeFailedTaskCount(): Flow<Int>
+
     /** 空间详情：该空间的进行中、待处理与失败任务，按空间隔离。 */
     @Query(
         """

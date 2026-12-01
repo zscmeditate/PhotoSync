@@ -42,6 +42,9 @@ import java.io.IOException
 /** 一次同步运行的结果；RETRY 由 WorkManager 按退避策略再次执行。 */
 enum class SyncRunResult { SUCCESS, RETRY, FAILURE }
 
+/** 全量同步的空间进度：index 为当前正在同步的空间下标（0 起），total 为空间总数。 */
+data class SyncAllProgress(val index: Int, val total: Int)
+
 /** 仅实现 Phase 3 的新增上传与 file_created 增量下载。 */
 class SyncEngine(
     private val repository: SyncRepository,
@@ -59,6 +62,10 @@ class SyncEngine(
      */
     private val _syncingSpaceIds = MutableStateFlow<Set<String>>(emptySet())
     val syncingSpaceIds: StateFlow<Set<String>> = _syncingSpaceIds.asStateFlow()
+
+    /** 全量同步的空间进度，供首页圆形按钮显示 1/6、2/6；非全量同步时为 null。 */
+    private val _syncAllProgress = MutableStateFlow<SyncAllProgress?>(null)
+    val syncAllProgress: StateFlow<SyncAllProgress?> = _syncAllProgress.asStateFlow()
 
     /**
      * 各空间「本次同步会话」的累计传输量，供通知栏实时进度使用。
@@ -163,9 +170,11 @@ class SyncEngine(
         // 不加全局锁，各设备以文件为颗粒度并行同步。
         // 远端文件是幂等的：不同设备不会同时上传同一路径（上传前会校验远端是否已变更），
         // 同一文件的下载/上传也不会互相覆盖——写冲突在路径冲突处理里解决。
+        val spaceIds = repository.spaceIds()
         try {
             var result = SyncRunResult.SUCCESS
-            for (spaceId in repository.spaceIds()) {
+            for ((index, spaceId) in spaceIds.withIndex()) {
+                _syncAllProgress.value = SyncAllProgress(index = index, total = spaceIds.size)
                 when (syncSpace(spaceId, skipLocalScan)) {
                     SyncRunResult.SUCCESS -> Unit
                     SyncRunResult.RETRY -> if (result == SyncRunResult.SUCCESS) result = SyncRunResult.RETRY
@@ -174,6 +183,7 @@ class SyncEngine(
             }
             return result
         } finally {
+            _syncAllProgress.value = null
             _phase.value = null
         }
     }

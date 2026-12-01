@@ -54,6 +54,12 @@ sealed interface BindOutcome {
     data object JoinPending : BindOutcome
 }
 
+/** 云端占用汇总：已加入空间的总占用字节数（活动文件 + 回收站）与活动文件总数。 */
+data class CloudStorageSummary(
+    val usedBytes: Long,
+    val fileCount: Int
+)
+
 /** 同步空间、成员、目录映射和本地扫描的统一入口。 */
 class SpaceRepository(
     private val apiClient: ApiClient,
@@ -204,6 +210,30 @@ class SpaceRepository(
             is ApiResult.Success -> ApiResult.Success(result.data.mappings.isNotEmpty())
             is ApiResult.Failure -> result
         }
+    }
+
+    /**
+     * 汇总本机已加入空间的云端占用与文件数（首页统计用）。
+     * 任一空间请求成功即返回合计，全部失败返回 null。
+     */
+    suspend fun getCloudStorageSummary(): CloudStorageSummary? {
+        val spaceIds = spaceDao.getAll().filter { it.role != "none" }.map { it.id }
+        if (spaceIds.isEmpty()) return CloudStorageSummary(usedBytes = 0L, fileCount = 0)
+        var usedBytes = 0L
+        var fileCount = 0
+        var anySuccess = false
+        spaceIds.forEach { spaceId ->
+            when (val result = apiCall { apiClient.api.getStorageStats(spaceId) }) {
+                is ApiResult.Success -> {
+                    usedBytes += (result.data.activeSize.toLongOrNull() ?: 0L) +
+                        (result.data.trashSize.toLongOrNull() ?: 0L)
+                    fileCount += result.data.activeFileCount
+                    anySuccess = true
+                }
+                is ApiResult.Failure -> Unit
+            }
+        }
+        return if (anySuccess) CloudStorageSummary(usedBytes, fileCount) else null
     }
 
     suspend fun refreshSpaces(): ApiResult<Unit> {

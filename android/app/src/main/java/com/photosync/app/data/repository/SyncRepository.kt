@@ -42,6 +42,9 @@ class SyncRepository(
 
     fun observeStats(spaceId: String): Flow<SyncTaskStats> = taskDao.observeStats(spaceId)
 
+    /** 全部空间的失败任务数：首页同步按钮据此显示错误图标。 */
+    fun observeFailedTaskCount(): Flow<Int> = taskDao.observeFailedTaskCount()
+
     /** 空间详情的任务列表：该空间的进行中、待处理与失败任务，按空间隔离。 */
     fun observeActiveTasks(spaceId: String): Flow<List<LocalSyncTask>> =
         taskDao.observeActiveBySpace(spaceId)

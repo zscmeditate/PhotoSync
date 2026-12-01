@@ -7,6 +7,7 @@ import com.photosync.app.data.local.LocalFolderMapping
 import com.photosync.app.data.local.LocalSpace
 import com.photosync.app.data.local.MappingStatus
 import com.photosync.app.data.remote.ApiResult
+import com.photosync.app.data.repository.CloudStorageSummary
 import com.photosync.app.data.repository.DeviceRepository
 import com.photosync.app.data.repository.SpaceRepository
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -46,6 +47,10 @@ class SpaceListViewModel(
     private val _refreshing = MutableStateFlow(false)
     val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
 
+    /** 首页云端统计：总占用与文件总数，null 表示尚未取到。 */
+    private val _cloudStorageSummary = MutableStateFlow<CloudStorageSummary?>(null)
+    val cloudStorageSummary: StateFlow<CloudStorageSummary?> = _cloudStorageSummary.asStateFlow()
+
     private val _loadError = MutableStateFlow<String?>(null)
     val loadError: StateFlow<String?> = _loadError.asStateFlow()
 
@@ -70,7 +75,10 @@ class SpaceListViewModel(
             _refreshing.value = true
             lastRefreshAt = System.currentTimeMillis()
             when (val result = spaceRepository.refreshSpaces()) {
-                is ApiResult.Success -> _loadError.value = null
+                is ApiResult.Success -> {
+                    _loadError.value = null
+                    _cloudStorageSummary.value = spaceRepository.getCloudStorageSummary()
+                }
                 is ApiResult.Failure -> {
                     _loadError.value = result.message
                     _messages.emit(result.message)
