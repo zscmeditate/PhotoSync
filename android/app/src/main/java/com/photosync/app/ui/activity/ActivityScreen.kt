@@ -4,12 +4,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,7 +40,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -149,7 +151,7 @@ fun ActivityScreen(spaceId: String? = null, onBack: () -> Unit) {
 }
 
 @Composable
-private fun ActivityRow(task: LocalSyncTask, spaceName: String? = null) {
+fun ActivityRow(task: LocalSyncTask, spaceName: String? = null) {
     val color = TaskPresentation.stateColor(task.state)
     val error = TaskPresentation.errorText(task.error)
     Surface(
@@ -158,59 +160,64 @@ private fun ActivityRow(task: LocalSyncTask, spaceName: String? = null) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            // 第一行：图标 + 类型 + 标题（文件名，超长省略）+ 状态
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = TaskPresentation.typeIcon(task.type),
-                    contentDescription = null,
-                    tint = TaskPresentation.typeColor(task.type),
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = TaskPresentation.typeLabel(task.type),
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = TaskPresentation.taskTitle(task),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = TaskPresentation.stateLabel(task.state),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = color,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-            // 第二行：完整文件名（含路径，不省略，长名自动换行；重命名显示旧 → 新）
-            Text(
-                text = TaskPresentation.taskPath(task),
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-            // 第三行：时间靠左，空间标签贴到卡片右下角
+            // 用 Row 的最小固有高度撑满，使右侧状态贴顶、空间标签贴底
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .height(IntrinsicSize.Min),
+                verticalAlignment = Alignment.Top
             ) {
-                Text(
-                    text = buildString {
-                        append(TaskPresentation.formatTime(task.updatedAt))
-                        append(if (task.size > 0) " · ${formatFileSize(task.size)}" else " · 大小未知")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = OnSurfaceMuted
-                )
-                Spacer(Modifier.weight(1f))
-                if (!spaceName.isNullOrBlank()) {
-                    SpaceTag(text = spaceName)
+                // 左：上图标、下类型（相对卡片垂直居中）
+                Column(
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = TaskPresentation.typeIcon(task.type),
+                        contentDescription = null,
+                        tint = TaskPresentation.typeColor(task.type),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    Text(
+                        text = TaskPresentation.typeLabel(task.type),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                // 中：上完整文件名、下日期与大小
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = TaskPresentation.recentFileName(task),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(Modifier.size(2.dp))
+                    Text(
+                        text = buildString {
+                            append(TaskPresentation.formatTime(task.updatedAt))
+                            append(if (task.size > 0) " · ${formatFileSize(task.size)}" else " · 大小未知")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnSurfaceMuted
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                // 右：状态始终贴顶、空间名称贴底，中间留白
+                Column(
+                    modifier = Modifier.fillMaxHeight(),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = TaskPresentation.stateLabel(task.state),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = color,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (!spaceName.isNullOrBlank()) {
+                        SpaceTag(text = spaceName)
+                    }
                 }
             }
             if (error != null) {

@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -102,6 +101,7 @@ import com.photosync.app.data.local.SyncTaskStats
 import com.photosync.app.data.local.SyncTaskType
 import com.photosync.app.data.sync.SpaceTaskCompletion
 import com.photosync.app.data.sync.SyncScheduler
+import com.photosync.app.ui.activity.ActivityRow
 import com.photosync.app.ui.components.AppSnackbarHost
 import com.photosync.app.ui.components.EmptyStateView
 import com.photosync.app.ui.components.SectionHeader
@@ -578,7 +578,7 @@ private fun HomeOverviewTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             SectionHeader(
-                title = "最近活动",
+                title = "今日活动",
                 modifier = Modifier.weight(1f)
             )
             IconButton(onClick = onOpenActivity) {
@@ -588,64 +588,28 @@ private fun HomeOverviewTab(
                 )
             }
         }
-        val recentTasks by app.container.syncRepository.observeRecentTasks(3)
+        val recentTasks by app.container.syncRepository.observeRecentTasks()
             .collectAsStateWithLifecycle(initialValue = emptyList())
-        if (recentTasks.isEmpty()) {
+        // 首页只展示今天的记录，卡片结构与「全部空间日志」一致
+        val todayDate = TaskPresentation.formatDate(System.currentTimeMillis())
+        val todayTasks = recentTasks.filter {
+            TaskPresentation.formatDate(it.updatedAt) == todayDate
+        }
+        if (todayTasks.isEmpty()) {
             SurfaceCard {
                 EmptyStateView(
                     icon = Icons.Filled.History,
-                    title = "同步活动",
-                    subtitle = "查看本机最近的上传、下载、删除与重命名记录"
+                    title = "今日同步活动",
+                    subtitle = "今天还没有上传、下载、删除或重命名记录"
                 )
             }
         } else {
-            SurfaceCard {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    recentTasks.forEachIndexed { index, task ->
-                        if (index > 0) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onOpenActivity)
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val icon = TaskPresentation.typeIcon(task.type)
-                            val tint = TaskPresentation.typeColor(task.type)
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = null,
-                                tint = tint,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = TaskPresentation.recentFileName(task),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "${TaskPresentation.typeLabel(task.type)} · ${TaskPresentation.formatTime(task.updatedAt)}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = OnSurfaceMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    val spaceName = spaces.firstOrNull { it.id == task.spaceId }?.name
-                                    if (spaceName != null) {
-                                        Spacer(Modifier.width(8.dp))
-                                        SpaceNameTag(spaceName)
-                                    }
-                                }
-                            }
-                        }
-                    }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                todayTasks.forEach { task ->
+                    ActivityRow(
+                        task = task,
+                        spaceName = spaces.firstOrNull { it.id == task.spaceId }?.name
+                    )
                 }
             }
         }
@@ -688,23 +652,6 @@ private fun OverviewCard(
         titleColor = titleColor,
         modifier = modifier,
         contentOffsetX = contentOffsetX
-    )
-}
-
-/** 最近活动条目右下角的空间名称标签。 */
-@Composable
-private fun SpaceNameTag(name: String) {
-    Text(
-        text = name,
-        style = MaterialTheme.typography.labelSmall,
-        color = PrimaryBlue,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
-            .widthIn(max = 110.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(PrimaryBlue.copy(alpha = 0.12f))
-            .padding(horizontal = 6.dp, vertical = 2.dp)
     )
 }
 
