@@ -21,10 +21,15 @@ data class DownloadPathPlan(
 )
 
 object MediaFileFilter {
-    private val extensions = setOf(
-        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "avif",
+    private val videoExtensions = setOf(
         "mp4", "mov", "mkv", "avi", "webm", "3gp", "mpeg", "mpg", "m4v"
     )
+    private val extensions = setOf(
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "avif"
+    ) + videoExtensions
+
+    fun isVideo(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase(Locale.ROOT) in videoExtensions
 
     fun isMedia(mimeType: String?, name: String): Boolean {
         if (mimeType?.startsWith("image/") == true || mimeType?.startsWith("video/") == true) {
@@ -104,6 +109,20 @@ object SyncEventPlanner {
         eventSha256: String
     ): Boolean = eventDeviceId == currentDeviceId &&
         isAlreadyAtEventVersion(indexedRemoteFileId, indexedSha256, eventFileId, eventSha256)
+
+    /**
+     * 本地索引已同步到比该事件更新的远端版本：事件属于历史快照，
+     * 直接跳过，避免重放旧事件时用旧内容覆盖新文件或重复下载旧版本。
+     */
+    fun isStaleEventVersion(
+        indexedRemoteFileId: String?,
+        indexedRemoteVersion: Int?,
+        eventFileId: String,
+        eventVersion: Int?
+    ): Boolean = indexedRemoteFileId == eventFileId &&
+        indexedRemoteVersion != null &&
+        eventVersion != null &&
+        eventVersion < indexedRemoteVersion
 }
 
 enum class ExistingLocalDecision { DOWNLOAD, INDEX_ONLY, CONFLICT }
@@ -352,5 +371,34 @@ object LocalChangeDetector {
         val bSha = b.sha256
         if (aSha.isNullOrBlank() || bSha.isNullOrBlank()) return false
         return aSha.equals(bSha, ignoreCase = true)
+    }
+}
+
+/** 文件重建只允许从完整、干净且已同步的基线开始，避免把既有变更伪装成重建结果。 */
+object LocalRebuildPreflight {
+    fun validate(oldFiles: List<LocalFileIndex>, newFiles: List<LocalFileIndex>): String? {
+        if (oldFiles.size != newFiles.size) return "本地文件数量与已同步索引不一致，请先完成同步"
+        val oldByPath = oldFiles.associateBy { it.relativePath }
+        for (newFile in newFiles) {
+            val oldFile = oldByPath[newFile.relativePath]
+                ?: return "${newFile.relativePath} 尚未建立同步索引"
+            validateFile(oldFile, newFile)?.let { return it }
+        }
+        return null
+    }
+
+    fun validateFile(oldFile: LocalFileIndex, newFile: LocalFileIndex): String? {
+        if (oldFile.status != FileSyncStatus.SYNCED || oldFile.remoteFileId.isNullOrBlank() ||
+            (oldFile.remoteVersion ?: 0) <= 0
+        ) {
+            return "${newFile.relativePath} 尚未完成同步"
+        }
+        if (oldFile.size != newFile.size) return "${newFile.relativePath} 在同步后已发生变化"
+        val oldSha = oldFile.sha256
+        val newSha = newFile.sha256
+        if (!oldSha.isNullOrBlank() && !newSha.isNullOrBlank() && !oldSha.equals(newSha, ignoreCase = true)) {
+            return "${newFile.relativePath} 在同步后已发生变化"
+        }
+        return null
     }
 }

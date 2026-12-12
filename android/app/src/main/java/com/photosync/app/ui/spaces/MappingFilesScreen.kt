@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -29,8 +30,10 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -55,6 +58,7 @@ import com.photosync.app.PhotoSyncApp
 import com.photosync.app.data.local.FileSyncStatus
 import com.photosync.app.data.local.LocalFileIndex
 import com.photosync.app.data.remote.ConflictDto
+import com.photosync.app.data.sync.LocalRebuildStage
 import com.photosync.app.ui.components.AppSnackbarHost
 import com.photosync.app.ui.components.ConfirmBottomSheet
 import com.photosync.app.ui.components.EmptyStateView
@@ -89,6 +93,9 @@ fun MappingFilesScreen(
     val conflicts by viewModel.conflicts.collectAsStateWithLifecycle()
     val conflictResolvingId by viewModel.conflictResolvingId.collectAsStateWithLifecycle()
     val failureDetail by viewModel.failureDetail.collectAsStateWithLifecycle()
+    val rebuildProgress by viewModel.rebuildProgress.collectAsStateWithLifecycle()
+    val rebuildRunning by viewModel.rebuildRunning.collectAsStateWithLifecycle()
+    val rebuildActive = rebuildProgress != null || rebuildRunning
     val snackbarHostState = remember { SnackbarHostState() }
     // 列表排序：字段 + 正序/倒序
     var sortKey by rememberSaveable { mutableStateOf(FileSortKey.NAME) }
@@ -98,6 +105,7 @@ fun MappingFilesScreen(
     }
     // 服务端冲突处理选择：conflict to resolution
     var conflictPending by remember { mutableStateOf<Pair<ConflictDto, String>?>(null) }
+    var showRebuildConfirm by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.messages.collect { snackbarHostState.showSnackbar(it) }
@@ -159,6 +167,56 @@ fun MappingFilesScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = OnSurfaceMuted
                             )
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = { showRebuildConfirm = true },
+                                enabled = mapping != null && !rebuildActive,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (rebuildActive) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Filled.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (rebuildActive) "正在重建并统一时间…" else "重建文件并统一时间")
+                            }
+                            if (rebuildActive) {
+                                val progress = rebuildProgress
+                                Spacer(Modifier.height(8.dp))
+                                if (progress?.stage == LocalRebuildStage.COPYING && progress.total > 0) {
+                                    LinearProgressIndicator(
+                                        progress = {
+                                            (progress.completed.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = when (progress?.stage) {
+                                        LocalRebuildStage.WAITING_FOR_SYNC -> "等待当前同步结束，随后开始重建…"
+                                        LocalRebuildStage.SCANNING ->
+                                            "正在扫描：${progress.currentFileName.ifEmpty { "准备中…" }}"
+                                        LocalRebuildStage.COPYING ->
+                                            "已处理 ${progress.completed}/${progress.total} · ${progress.currentFileName}"
+                                        null -> "正在准备重建及时间统一…"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = OnSurfaceMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -220,6 +278,16 @@ fun MappingFilesScreen(
             onKeepCloud = { viewModel.resolveFile(detail.file, FileResolveAction.KEEP_CLOUD) },
             onDeleteBoth = { viewModel.resolveFile(detail.file, FileResolveAction.DELETE_BOTH) },
             onDismiss = { viewModel.closeFailureDetail() }
+        )
+    }
+
+    if (showRebuildConfirm) {
+        ConfirmBottomSheet(
+            title = "重建文件并统一时间",
+            message = "请先让各设备同步到最新版本。若存在未同步文件、待执行或失败任务、待确认删除，操作会在复制前停止。操作会逐个复制本空间目录中的文件，将 JPEG、PNG、WebP 的拍摄、数字化和修改时间，以及所有文件的文件修改时间统一为执行当天的本地 08:00，再删除原文件并恢复原来的路径和文件名；其他格式的内容保持原样。操作期间禁止同步运行，操作本身不会创建同步任务。请确保目录有足够的临时空间，且不要从其他应用修改这些文件。",
+            confirmText = "开始重建",
+            onConfirm = viewModel::rebuildAllFiles,
+            onDismiss = { showRebuildConfirm = false }
         )
     }
 

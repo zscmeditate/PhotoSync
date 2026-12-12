@@ -79,7 +79,7 @@ class SpaceDetailViewModel(
             _resolvingBulkDelete.value = true
             try {
                 syncRepository.confirmPendingDeletions(spaceId)
-                val result = syncEngine.runQueuedTasks()
+                val result = syncEngine.runQueuedTasks(spaceId)
                 val msg = when (result) {
                     SyncRunResult.SUCCESS -> "已同步删除云端文件"
                     SyncRunResult.RETRY -> "删除已提交，等待下一次同步"
@@ -456,7 +456,7 @@ class SpaceDetailViewModel(
         appScope.launch {
             _syncing.value = true
             try {
-                val result = syncEngine.runQueuedTasks()
+                val result = syncEngine.runQueuedTasks(spaceId)
                 val msg = when (result) {
                     SyncRunResult.SUCCESS -> "队列任务已处理完成"
                     SyncRunResult.RETRY -> "暂时无法执行，请稍后重试"

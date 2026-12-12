@@ -190,7 +190,9 @@ fun ActivityRow(task: LocalSyncTask, spaceName: String? = null) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = TaskPresentation.recentFileName(task),
-                        style = MaterialTheme.typography.bodyMedium
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium
                     )
                     Spacer(Modifier.size(2.dp))
                     Text(

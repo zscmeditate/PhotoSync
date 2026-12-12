@@ -38,6 +38,20 @@ class LocalChangeDetectorTest {
     }
 
     @Test
+    fun rebuiltCopyWithNormalizedHashNewUriAndTimestamp_producesNoChange() {
+        val normalizedSha = "b".repeat(64)
+        val old = listOf(index("a.jpg", sha256 = normalizedSha, remoteFileId = "f1", remoteVersion = 1))
+        val scannedAfterRebuild = listOf(
+            index("a.jpg", sha256 = normalizedSha).copy(
+                modifiedAt = 1_234_567L,
+                docUri = "content://doc/rebuilt/a.jpg",
+                lastScannedAt = 1_234_568L
+            )
+        )
+        assertTrue(LocalChangeDetector.detect(old, scannedAfterRebuild).isEmpty())
+    }
+
+    @Test
     fun modifiedSyncedFile_producesModifyWithBaseVersion() {
         val old = listOf(index("a.jpg", sha256 = "a".repeat(64), remoteFileId = "f1", remoteVersion = 2))
         val new = listOf(index("a.jpg", sha256 = "b".repeat(64)))
@@ -143,5 +157,26 @@ class LocalChangeDetectorTest {
     @Test
     fun bulkDeleteAtThreshold_doesNotRequireConfirmation() {
         assertFalse(BulkDeletionPolicy.requiresConfirmation(3, maxAutoDeletions = 3))
+    }
+
+    @Test
+    fun rebuildPreflight_acceptsFullySyncedMatchingFiles() {
+        val old = listOf(index("a.jpg", remoteFileId = "f1", remoteVersion = 1))
+        val scanned = listOf(index("a.jpg"))
+        assertEquals(null, LocalRebuildPreflight.validate(old, scanned))
+    }
+
+    @Test
+    fun rebuildPreflight_rejectsPendingOrUnindexedFiles() {
+        val pending = index("a.jpg", status = FileSyncStatus.PENDING_UPLOAD)
+        assertTrue(LocalRebuildPreflight.validate(listOf(pending), listOf(index("a.jpg"))) != null)
+        assertTrue(LocalRebuildPreflight.validate(emptyList(), listOf(index("a.jpg"))) != null)
+    }
+
+    @Test
+    fun rebuildPreflight_rejectsExistingLocalContentChange() {
+        val old = listOf(index("a.jpg", remoteFileId = "f1", remoteVersion = 1))
+        val changed = listOf(index("a.jpg", sha256 = "b".repeat(64)))
+        assertTrue(LocalRebuildPreflight.validate(old, changed) != null)
     }
 }

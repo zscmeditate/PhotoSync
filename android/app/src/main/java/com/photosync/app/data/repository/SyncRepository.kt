@@ -103,6 +103,8 @@ class SyncRepository(
     suspend fun file(mappingId: String, relativePath: String): LocalFileIndex? =
         fileDao.getByPath(mappingId, relativePath)
 
+    suspend fun saveFile(file: LocalFileIndex) = fileDao.upsert(file)
+
     suspend fun task(id: String): LocalSyncTask? = taskDao.getById(id)
 
     suspend fun taskForEvent(spaceId: String, revision: String): LocalSyncTask? =
@@ -346,6 +348,9 @@ class SyncRepository(
                     is LocalChange.Delete -> {
                         // 批量删除已转入待确认，本轮不提交删除任务。
                         if (pendingBulkDelete) continue
+                        // 从未与云端建立关联的本地文件（如历史回放复活后又被删除）无需提交删除，
+                        // 也不会生成失败任务；其遗留的上传任务由 cancelTasksForVanishedFiles 撤销。
+                        if (change.fileId.isNullOrBlank()) continue
                         coveredPaths.add(change.relativePath)
                         enqueueMutationTask(
                             spaceId, mapping, SyncTaskType.DELETE,
@@ -696,7 +701,8 @@ class SyncRepository(
         fileId: String,
         revision: String,
         type: String,
-        size: Long = 0L
+        size: Long = 0L,
+        oldLocalRelativePath: String? = null
     ): LocalSyncTask {
         taskForEvent(spaceId, revision)?.let { return it }
         val now = System.currentTimeMillis()
@@ -710,6 +716,7 @@ class SyncRepository(
             remoteRelativePath = remotePath,
             fileId = fileId,
             size = size,
+            oldLocalRelativePath = oldLocalRelativePath,
             operationId = "",
             eventRevision = revision,
             createdAt = now,

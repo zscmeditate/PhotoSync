@@ -80,7 +80,8 @@ class AppContainer(context: Context) {
 
     val syncEngine = SyncEngine(
         repository = syncRepository,
-        fileStore = SafFileStore(context.applicationContext)
+        fileStore = SafFileStore(context.applicationContext),
+        folderScanner = FolderScanner(context.applicationContext)
     )
 
     val syncProgressNotifier = SyncProgressNotifier(
@@ -90,7 +91,6 @@ class AppContainer(context: Context) {
     )
 
     val syncRealtimeClient = SyncRealtimeClient(
-        context = context.applicationContext,
         apiClient = apiClient,
         repository = syncRepository
     )

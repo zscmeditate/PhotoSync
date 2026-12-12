@@ -11,6 +11,8 @@ import com.photosync.app.data.repository.MaintenanceRepository
 import com.photosync.app.data.repository.SpaceRepository
 import com.photosync.app.data.repository.SyncRepository
 import com.photosync.app.data.sync.FileFailureInfo
+import com.photosync.app.data.sync.LocalRebuildProgress
+import com.photosync.app.data.sync.LocalRebuildStage
 import com.photosync.app.data.sync.SyncEngine
 import com.photosync.app.data.sync.SyncScheduler
 import com.photosync.app.ui.util.ErrorMessages
@@ -35,13 +37,20 @@ class MappingFilesViewModel(
     private val syncEngine: SyncEngine,
     private val maintenanceRepository: MaintenanceRepository,
     private val app: PhotoSyncApp,
-    mappingId: String
+    private val mappingId: String
 ) : ViewModel() {
     val mapping: StateFlow<LocalFolderMapping?> = spaceRepository.observeMapping(mappingId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val files: StateFlow<List<LocalFileIndex>> = spaceRepository.observeFiles(mappingId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val rebuildRunning: StateFlow<Boolean> = syncEngine.rebuildingMappingIds
+        .map { mappingId in it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    private val _rebuildProgress = MutableStateFlow<LocalRebuildProgress?>(null)
+    val rebuildProgress: StateFlow<LocalRebuildProgress?> = _rebuildProgress.asStateFlow()
 
     /** 失败原因：本地相对路径 → 对应失败任务的错误信息。 */
     val taskErrors: StateFlow<Map<String, String>> = mapping
@@ -102,6 +111,30 @@ class MappingFilesViewModel(
                     SyncScheduler.enqueue(app, force = true, spaceId = mapping.value?.spaceId)
                 }
                 is ApiResult.Failure -> _messages.emit(ErrorMessages.of(result))
+            }
+        }
+    }
+
+    /** 离开页面后仍在应用级作用域执行，同步直到重建结束才会重新获得运行机会。 */
+    fun rebuildAllFiles() {
+        if (_rebuildProgress.value != null || rebuildRunning.value) return
+        _rebuildProgress.value = LocalRebuildProgress(LocalRebuildStage.WAITING_FOR_SYNC)
+        app.appScope.launch {
+            try {
+                val result = syncEngine.rebuildLocalFiles(mappingId) { _rebuildProgress.value = it }
+                val message = when {
+                    result.error != null -> "重建并统一时间失败：${result.error}"
+                    result.total == 0 -> "没有需要重建的文件"
+                    result.failures.isEmpty() ->
+                        "重建及时间统一完成：${result.rebuilt} 个文件，未产生同步任务"
+                    else ->
+                        "已重建 ${result.rebuilt}/${result.total} 个文件，${result.failures.size} 个失败：${result.failures.first()}"
+                }
+                _messages.emit(message)
+            } catch (e: Exception) {
+                _messages.emit("重建并统一时间中断：${e.message ?: "未知错误"}")
+            } finally {
+                _rebuildProgress.value = null
             }
         }
     }

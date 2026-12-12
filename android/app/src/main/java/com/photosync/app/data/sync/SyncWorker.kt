@@ -32,6 +32,11 @@ class SyncWorker(
         val app = applicationContext as? PhotoSyncApp ?: return Result.failure()
         if (app.container.syncRepository.currentDeviceId().isNullOrBlank()) return Result.failure()
         val preferences = app.container.settingsRepository.getSyncPreferences()
+        // 自动同步已关闭且非手动触发：跳过遗留的排队任务，避免重启后自动执行同步。
+        val isManual = inputData.getBoolean(KEY_MANUAL, false)
+        if (!isManual && !preferences.autoSyncEnabled) {
+            return Result.success()
+        }
         if (preferences.wifiOnly && !hasWifiOrEthernet(applicationContext)) {
             // 仅 Wi-Fi 模式：等待网络条件满足后由 WorkManager 重试，不消耗蜂窝流量。
             return Result.retry()
@@ -89,6 +94,9 @@ class SyncWorker(
 
         /** 输入参数：true 时只拉取云端变更与执行队列任务，不扫描本地目录（实时提示使用）。 */
         const val KEY_SKIP_LOCAL_SCAN = "skipLocalScan"
+
+        /** 输入参数：true 表示手动触发，不受「自动同步」开关约束。 */
+        const val KEY_MANUAL = "isManual"
     }
 
     private fun hasWifiOrEthernet(context: Context): Boolean {
@@ -122,6 +130,8 @@ object SyncScheduler {
         val inputData = Data.Builder().apply {
             if (!spaceId.isNullOrBlank()) putString(SyncWorker.KEY_SPACE_ID, spaceId)
             if (skipLocalScan) putBoolean(SyncWorker.KEY_SKIP_LOCAL_SCAN, true)
+            // force=true 表示手动触发，不受「自动同步」开关约束（开关校验在 doWork 内完成）。
+            putBoolean(SyncWorker.KEY_MANUAL, force)
         }.build()
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
             .setInputData(inputData)

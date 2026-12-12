@@ -66,7 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -122,7 +122,9 @@ import com.photosync.app.ui.theme.PrimaryBlue
 import com.photosync.app.ui.theme.PrimaryBlueDark
 import com.photosync.app.ui.theme.RadiusCard
 import com.photosync.app.ui.theme.SuccessGreen
+import com.photosync.app.ui.theme.SuccessGreenDark
 import com.photosync.app.ui.theme.WarningOrange
+import com.photosync.app.ui.theme.WarningOrangeDark
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -383,12 +385,13 @@ private fun HomeOverviewTab(
         } else {
             0f
         }
-        // 圆形按钮配色：同步中红色渐变、刚同步完绿色、出错橙色；文字统一白色
+        // 圆形按钮配色：同步中红色、刚同步完绿色、出错橙色；文字统一白色。
+        // 竖向渐变按凹陷光照取「上深下浅」，配合内阴影形成下陷感。
         val circleBrush = when {
-            showSyncing -> Brush.verticalGradient(listOf(ErrorRed, ErrorRedDark))
-            showSyncedIcon && !hasSyncError -> Brush.verticalGradient(listOf(SuccessGreen, SuccessGreen))
-            hasSyncError -> Brush.verticalGradient(listOf(WarningOrange, WarningOrange))
-            else -> Brush.verticalGradient(listOf(PrimaryBlue, PrimaryBlueDark))
+            showSyncing -> Brush.verticalGradient(listOf(ErrorRedDark, ErrorRed))
+            showSyncedIcon && !hasSyncError -> Brush.verticalGradient(listOf(SuccessGreenDark, SuccessGreen))
+            hasSyncError -> Brush.verticalGradient(listOf(WarningOrangeDark, WarningOrange))
+            else -> Brush.verticalGradient(listOf(PrimaryBlueDark, PrimaryBlue))
         }
         val circleContentColor = Color.White
         val circleSecondaryColor = Color.White.copy(alpha = 0.88f)
@@ -504,9 +507,9 @@ private fun HomeOverviewTab(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .size(160.dp)
-                    .shadow(elevation = 10.dp, shape = CircleShape)
                     .clip(CircleShape)
                     .background(circleBrush)
+                    .neumorphicInset()
                     .then(
                         if (spaces.isEmpty()) {
                             Modifier
@@ -631,6 +634,53 @@ private fun syncRemainingText(stats: SyncTaskStats?, session: SpaceTaskCompletio
         }
     }
     return if (lines.isEmpty()) "正在同步…" else lines.joinToString("\n")
+}
+
+/**
+ * 新拟态内阴影：光从左上方来，左上内侧压暗、右下内侧提亮，
+ * 再沿圆周叠一圈淡暗角，让圆形按钮呈现「凹陷」的按压感。
+ * 需接在 .clip(shape) + .background(...) 之后，溢出的光影会被裁到圆内。
+ */
+private fun Modifier.neumorphicInset(
+    darkAlpha: Float = 0.50f,
+    lightAlpha: Float = 0.35f,
+    vignetteAlpha: Float = 0.12f
+): Modifier = drawWithContent {
+    drawContent()
+    val radius = size.minDimension / 2f
+    // 左上内阴影
+    drawRect(
+        brush = Brush.linearGradient(
+            colorStops = arrayOf(
+                0f to Color.Black.copy(alpha = darkAlpha),
+                0.5f to Color.Transparent
+            ),
+            start = Offset.Zero,
+            end = Offset(size.width, size.height)
+        )
+    )
+    // 右下内高光
+    drawRect(
+        brush = Brush.linearGradient(
+            colorStops = arrayOf(
+                0f to Color.White.copy(alpha = lightAlpha),
+                0.45f to Color.Transparent
+            ),
+            start = Offset(size.width, size.height),
+            end = Offset.Zero
+        )
+    )
+    // 沿圆周的淡暗角，加强凹陷立体感
+    drawCircle(
+        brush = Brush.radialGradient(
+            colorStops = arrayOf(
+                0.70f to Color.Transparent,
+                1f to Color.Black.copy(alpha = vignetteAlpha)
+            ),
+            radius = radius
+        ),
+        radius = radius
+    )
 }
 
 /** 顶部卡片统一样式：上方一行大字，下方一行「小图标 + 小字」。 */

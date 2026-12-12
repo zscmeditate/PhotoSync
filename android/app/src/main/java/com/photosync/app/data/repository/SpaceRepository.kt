@@ -740,6 +740,19 @@ class SpaceRepository(
         }
 
         val scannedAt = Instant.now().toString()
+        // 安全保护：空扫描结果绝不能清空索引。当扫描返回 0 个文件但该空间之前有已索引文件时，
+        // 极可能是 SAF 目录访问异常、临时目录不可见或时序问题，此时若直接 replace 会把所有
+        // 已同步文件判为“本地已删除”并触发云端删除。改为中止扫描并报错，保留原索引。
+        val previousCount = fileDao.getByMapping(mappingId).size
+        if (files.isEmpty() && previousCount > 0) {
+            mappingDao.upsert(
+                original.copy(status = MappingStatus.ERROR, lastScanComplete = false)
+            )
+            return ApiResult.Failure(
+                "SCAN_EMPTY_SUSPECT",
+                "扫描返回空列表但本地索引有 $previousCount 个文件，疑似目录访问异常，已中止以保护云端文件"
+            )
+        }
         try {
             database.withTransaction {
                 fileDao.replaceAfterCompleteScan(mappingId, files)

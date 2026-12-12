@@ -38,6 +38,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.time.LocalDate
+import java.time.ZoneId
 
 /** 一次同步运行的结果；RETRY 由 WorkManager 按退避策略再次执行。 */
 enum class SyncRunResult { SUCCESS, RETRY, FAILURE }
@@ -45,10 +47,27 @@ enum class SyncRunResult { SUCCESS, RETRY, FAILURE }
 /** 全量同步的空间进度：index 为当前正在同步的空间下标（0 起），total 为空间总数。 */
 data class SyncAllProgress(val index: Int, val total: Int)
 
+enum class LocalRebuildStage { WAITING_FOR_SYNC, SCANNING, COPYING }
+
+data class LocalRebuildProgress(
+    val stage: LocalRebuildStage,
+    val completed: Int = 0,
+    val total: Int = 0,
+    val currentFileName: String = ""
+)
+
+data class LocalRebuildResult(
+    val total: Int = 0,
+    val rebuilt: Int = 0,
+    val failures: List<String> = emptyList(),
+    val error: String? = null
+)
+
 /** 仅实现 Phase 3 的新增上传与 file_created 增量下载。 */
 class SyncEngine(
     private val repository: SyncRepository,
-    private val fileStore: SafFileStore
+    private val fileStore: SafFileStore,
+    private val folderScanner: FolderScanner
 ) {
     private val api = repository.apiClient.api
 
@@ -80,6 +99,11 @@ class SyncEngine(
      * 从而产生「重复下载新文件名」「把旧文件名当新文件上传」等幻影任务。
      */
     private val syncMutex = Mutex()
+
+    /** 本地原样重建与同步共用 syncMutex；rebuildMutex 防止重复发起重建。 */
+    private val rebuildMutex = Mutex()
+    private val _rebuildingMappingIds = MutableStateFlow<Set<String>>(emptySet())
+    val rebuildingMappingIds: StateFlow<Set<String>> = _rebuildingMappingIds.asStateFlow()
 
     private fun setPhase(text: String) {
         _phase.value = text
@@ -193,7 +217,8 @@ class SyncEngine(
      * 不做本地扫描、不规划新任务、不拉取远端事件，失败任务也不重排（由用户显式处理）。
      * 供「刷新」按钮使用，成本低、可频繁触发。
      */
-    suspend fun runQueuedTasks(): SyncRunResult = syncMutex.withLock { runQueuedTasksLocked() }
+    suspend fun runQueuedTasks(scopeSpaceId: String? = null): SyncRunResult =
+        syncMutex.withLock { runQueuedTasksLocked(scopeSpaceId) }
 
     /**
      * 进程启动或界面回到前台时调用：引擎空闲说明没有任何传输在执行，
@@ -212,11 +237,130 @@ class SyncEngine(
     }
 
 
-    private suspend fun runQueuedTasksLocked(): SyncRunResult {
+    /**
+     * 将目录中的全部文件复制、统一时间戳、校验后替换原文件。整个操作持有同步互斥锁，
+     * 不扫描差异、不创建同步任务；成功替换后写回副本元数据，使后续扫描使用重建后的基线。
+     */
+    suspend fun rebuildLocalFiles(
+        mappingId: String,
+        onProgress: (LocalRebuildProgress) -> Unit = {}
+    ): LocalRebuildResult {
+        if (!rebuildMutex.tryLock()) {
+            return LocalRebuildResult(error = "已有文件重建操作正在进行")
+        }
+        _rebuildingMappingIds.update { it + mappingId }
+        try {
+            onProgress(LocalRebuildProgress(LocalRebuildStage.WAITING_FOR_SYNC))
+            return syncMutex.withLock {
+                val mapping = repository.mapping(mappingId)
+                    ?: return@withLock LocalRebuildResult(error = "本地目录映射不存在")
+                val scannedFiles = try {
+                    folderScanner.scan(mapping) { progress ->
+                        onProgress(
+                            LocalRebuildProgress(
+                                stage = LocalRebuildStage.SCANNING,
+                                completed = progress.scannedCount,
+                                currentFileName = progress.currentFileName
+                            )
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@withLock LocalRebuildResult(error = e.message ?: "扫描本地目录失败")
+                }
+                val cursor = repository.cursor(mapping.spaceId, mapping.deviceId)
+                if (cursor == null ||
+                    DecimalContract.compareRevisions(cursor.lastAppliedRevision, cursor.serverRevision) != 0
+                ) {
+                    return@withLock LocalRebuildResult(error = "云端变更尚未完整同步，请先完成一次同步")
+                }
+                if (repository.activeRemotePaths(mapping.spaceId).isNotEmpty()) {
+                    return@withLock LocalRebuildResult(error = "仍有待执行或失败的同步任务，请先处理完成")
+                }
+                if (repository.pendingDeletionPaths(mapping.spaceId).isNotEmpty()) {
+                    return@withLock LocalRebuildResult(error = "仍有待确认的删除，请先处理完成")
+                }
+                LocalRebuildPreflight.validate(repository.files(mappingId), scannedFiles)?.let { error ->
+                    return@withLock LocalRebuildResult(error = error)
+                }
+                val total = scannedFiles.size
+                // 视频优先、照片随后；sortedBy 为稳定排序，各组内部保持扫描顺序。
+                val filesToRebuild = scannedFiles.sortedBy { file ->
+                    if (MediaFileFilter.isVideo(file.fileName)) 0 else 1
+                }
+                // 整批共用执行当天的本地 08:00，避免跨午夜或逐文件计算产生不同时间。
+                val normalizedAt = LocalDate.now()
+                    .atTime(8, 0)
+                    .atZone(ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli()
+                var rebuiltCount = 0
+                val failures = mutableListOf<String>()
+                onProgress(LocalRebuildProgress(LocalRebuildStage.COPYING, total = total))
+                filesToRebuild.forEachIndexed { index, scannedFile ->
+                    onProgress(
+                        LocalRebuildProgress(
+                            stage = LocalRebuildStage.COPYING,
+                            completed = index,
+                            total = total,
+                            currentFileName = scannedFile.fileName
+                        )
+                    )
+                    try {
+                        val baseline = repository.file(mappingId, scannedFile.relativePath)
+                            ?: throw SafFileException("文件尚未建立同步索引")
+                        LocalRebuildPreflight.validateFile(baseline, scannedFile)?.let { error ->
+                            throw SafFileException(error)
+                        }
+                        val rebuilt = fileStore.rebuildWithVerifiedCopy(
+                            mapping = mapping,
+                            localRelativePath = scannedFile.relativePath,
+                            expectedSize = scannedFile.size,
+                            expectedSha256 = scannedFile.sha256,
+                            normalizedAt = normalizedAt
+                        )
+                        // 复制源与已同步基线一致，记录归一化后的真实内容，后续扫描不会误判修改。
+                        repository.saveFile(
+                            baseline.copy(
+                                size = rebuilt.digest.size,
+                                modifiedAt = normalizedAt,
+                                // 大文件扫描规则不计算哈希，保持 null；其他文件记录归一化后的真实摘要。
+                                sha256 = if (scannedFile.sha256 == null) null else rebuilt.digest.sha256,
+                                docUri = rebuilt.document.uri.toString(),
+                                lastScannedAt = scannedFile.lastScannedAt
+                            )
+                        )
+                        rebuiltCount++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failures += "${scannedFile.relativePath}：${e.message ?: "处理失败"}"
+                    }
+                    onProgress(
+                        LocalRebuildProgress(
+                            stage = LocalRebuildStage.COPYING,
+                            completed = index + 1,
+                            total = total,
+                            currentFileName = scannedFile.fileName
+                        )
+                    )
+                }
+                LocalRebuildResult(total = total, rebuilt = rebuiltCount, failures = failures)
+            }
+        } finally {
+            _rebuildingMappingIds.update { it - mappingId }
+            rebuildMutex.unlock()
+        }
+    }
+
+
+    private suspend fun runQueuedTasksLocked(scopeSpaceId: String? = null): SyncRunResult {
         val deviceId = repository.currentDeviceId() ?: return SyncRunResult.FAILURE
         try {
             var result = SyncRunResult.SUCCESS
-            for (spaceId in repository.spaceIds()) {
+            val targetSpaces = if (scopeSpaceId.isNullOrBlank()) repository.spaceIds() else listOf(scopeSpaceId)
+            for (spaceId in targetSpaces) {
                 beginSession(spaceId)
                 try {
                     repository.recoverRunning(spaceId)
@@ -832,21 +976,49 @@ class SyncEngine(
         deviceId: String,
         mappings: List<com.photosync.app.data.local.LocalFolderMapping>
     ): SyncRunResult {
-        var since = repository.cursor(spaceId, deviceId)?.lastAppliedRevision ?: "0"
+        var since = repository.cursor(spaceId, deviceId)?.lastAppliedRevision
         // 源文件已不存在的失败上传任务（并发同步被改名抢走等）也没有重试意义，一并清理。
         runCatching { repository.deleteFailedUploadsWithoutLocalFile(spaceId) }
         setPhase("正在获取云端变更…")
         try {
-            DecimalContract.revision(since)
+            if (since == null) {
+                // 本地游标丢失（重装、数据库重建、清数据）时不能从 rev 0 重放：
+                // 先向服务端取本设备已确认的进度作为起点，否则整个空间的历史事件都会
+                // 被重新执行，把已删除或旧版本的文件重新下载回来。
+                val status = when (
+                    val result = apiCall { api.getSyncStatus(spaceId, deviceId) }
+                ) {
+                    is ApiResult.Failure -> return if (result.isNetwork) {
+                        SyncRunResult.RETRY
+                    } else {
+                        SyncRunResult.FAILURE
+                    }
+                    is ApiResult.Success -> result.data
+                }
+                DecimalContract.revision(status.lastAppliedRevision)
+                DecimalContract.revision(status.serverRevision)
+                since = status.lastAppliedRevision
+                repository.saveCursor(
+                    LocalSyncCursor(
+                        spaceId,
+                        deviceId,
+                        status.lastAppliedRevision,
+                        status.serverRevision,
+                        System.currentTimeMillis()
+                    )
+                )
+            }
+            var cursorRevision = since ?: "0"
+            DecimalContract.revision(cursorRevision)
             val rules = mappings.map {
                 SyncMappingRule(it.id, it.onlyMedia)
             }
             // 阶段一：先拉取全部远端事件（只读、不确认），逐页校验游标契约。
             val events = mutableListOf<SyncEventDto>()
-            var previous = since
+            var previous = cursorRevision
             while (true) {
                 val changes = when (
-                    val result = apiCall { api.getChanges(spaceId, deviceId, since, PAGE_SIZE) }
+                    val result = apiCall { api.getChanges(spaceId, deviceId, cursorRevision, PAGE_SIZE) }
                 ) {
                     is ApiResult.Failure -> return if (result.isNetwork) {
                         SyncRunResult.RETRY
@@ -860,7 +1032,7 @@ class SyncEngine(
                 if (changes.events.isEmpty()) {
                     if (events.isEmpty()) {
                         if (changes.hasMore ||
-                            DecimalContract.compareRevisions(changes.nextRevision, since) != 0
+                            DecimalContract.compareRevisions(changes.nextRevision, cursorRevision) != 0
                         ) {
                             return SyncRunResult.FAILURE
                         }
@@ -868,7 +1040,7 @@ class SyncEngine(
                             LocalSyncCursor(
                                 spaceId,
                                 deviceId,
-                                since,
+                                cursorRevision,
                                 changes.serverRevision,
                                 System.currentTimeMillis()
                             )
@@ -895,7 +1067,7 @@ class SyncEngine(
                     return SyncRunResult.FAILURE
                 }
                 if (!changes.hasMore) break
-                since = previous
+                cursorRevision = previous
             }
 
             // 阶段二：先为所有对象事件预建持久化下载任务、为删除事件预建 DELETE 标记任务
@@ -944,18 +1116,25 @@ class SyncEngine(
                 }
                 DecimalContract.revision(ack.lastAppliedRevision)
                 DecimalContract.revision(ack.serverRevision)
-                if (DecimalContract.compareRevisions(ack.lastAppliedRevision, revision) != 0) {
+                val appliedRevision = ack.lastAppliedRevision
+                if (DecimalContract.compareRevisions(appliedRevision, revision) < 0) {
                     return SyncRunResult.FAILURE
                 }
+                // 服务端记录的本设备进度比本次上报更靠后（例如上次确认后本地游标未落库），
+                // 采纳服务端进度而不是判失败，避免本地游标永远写不进去、每次从头重放历史事件。
                 repository.saveCursor(
                     LocalSyncCursor(
                         spaceId,
                         deviceId,
-                        revision,
+                        appliedRevision,
                         ack.serverRevision,
                         System.currentTimeMillis()
                     )
                 )
+                if (DecimalContract.compareRevisions(appliedRevision, revision) > 0) {
+                    // 剩余事件都已被本设备确认过，无需继续应用；下一轮从服务端进度继续。
+                    return SyncRunResult.SUCCESS
+                }
             }
             return if (eventFailed) SyncRunResult.FAILURE else SyncRunResult.SUCCESS
         } catch (e: CancellationException) {
@@ -995,6 +1174,14 @@ class SyncEngine(
             }
             val oldIndex = repository.file(mapping.id, plan.localRelativePath)
             if (event.type == "file_updated" && event.deviceId == deviceId) return
+            // 本地已是更新的版本：这是历史事件重放，跳过以免用旧内容重复下载/覆盖新文件。
+            if (SyncEventPlanner.isStaleEventVersion(
+                    oldIndex?.remoteFileId, oldIndex?.remoteVersion,
+                    payload.fileId, payload.version
+                )
+            ) {
+                return
+            }
             // 本地索引已是该事件的文件与内容（无论事件来自哪台设备）：纯空操作，不建下载任务。
             // 否则每次重放云端事件都会冒出一批「瞬间下载成功」的假下载记录。
             if (SyncEventPlanner.isAlreadyAtEventVersion(
@@ -1123,6 +1310,15 @@ class SyncEngine(
                 return SyncRunResult.FAILURE
             }
             val oldIndex = repository.file(mapping.id, plan.localRelativePath)
+            // 本地已是更新的版本：这是历史事件重放，跳过以免旧内容覆盖新文件。
+            if (oldIndex != null && SyncEventPlanner.isStaleEventVersion(
+                    oldIndex.remoteFileId, oldIndex.remoteVersion,
+                    payload.fileId, payload.version
+                )
+            ) {
+                settleSkippedEventTask(spaceId, event.revision)
+                return SyncRunResult.SUCCESS
+            }
             if (oldIndex != null && SyncEventPlanner.isAlreadyAtEventVersion(
                     oldIndex.remoteFileId, oldIndex.sha256,
                     payload.fileId, expectedSha256
@@ -1502,7 +1698,8 @@ class SyncEngine(
             if (oldPlan.mappingId != newPlan.mappingId) {
                 val marker = repository.getOrCreateEventMarkerTask(
                     spaceId, oldPlan.mappingId, oldPlan.localRelativePath, oldPlan.remoteRelativePath,
-                    payload.fileId, event.revision, SyncTaskType.RENAME
+                    payload.fileId, event.revision, SyncTaskType.RENAME,
+                    oldLocalRelativePath = oldPlan.localRelativePath
                 )
                 repository.markTaskFailed(marker, "SYNC_CONTRACT_INVALID", "跨映射重命名暂不支持")
                 return SyncRunResult.FAILURE
@@ -1519,7 +1716,8 @@ class SyncEngine(
                 if (renamedIndex?.remoteFileId == payload.fileId) {
                     repository.getOrCreateEventMarkerTask(
                         spaceId, mapping.id, newPlan.localRelativePath, newPlan.remoteRelativePath,
-                        payload.fileId, event.revision, SyncTaskType.RENAME, size = renamedIndex.size
+                        payload.fileId, event.revision, SyncTaskType.RENAME, size = renamedIndex.size,
+                        oldLocalRelativePath = oldPlan.localRelativePath
                     ).let { repository.completeTask(it) }
                 }
                 return SyncRunResult.SUCCESS
@@ -1527,7 +1725,8 @@ class SyncEngine(
             if (isLocalDiverged(mapping, oldIndex)) {
                 val marker = repository.getOrCreateEventMarkerTask(
                     spaceId, mapping.id, oldPlan.localRelativePath, oldPlan.remoteRelativePath,
-                    payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size
+                    payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size,
+                    oldLocalRelativePath = oldPlan.localRelativePath
                 )
                 repository.markTaskFailed(marker, "LOCAL_PATH_CONFLICT", "本地文件已修改，未执行远端重命名")
                 return SyncRunResult.FAILURE
@@ -1563,7 +1762,8 @@ class SyncEngine(
                     repository.removeActiveTasksForPath(spaceId, mapping.id, newPlan.localRelativePath)
                     repository.getOrCreateEventMarkerTask(
                         spaceId, mapping.id, newPlan.localRelativePath, newPlan.remoteRelativePath,
-                        payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size
+                        payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size,
+                        oldLocalRelativePath = oldPlan.localRelativePath
                     ).let { repository.completeTask(it) }
                     return SyncRunResult.SUCCESS
                 }
@@ -1572,7 +1772,8 @@ class SyncEngine(
                     repository.deleteIndex(mapping.id, oldPlan.localRelativePath)
                     repository.getOrCreateEventMarkerTask(
                         spaceId, mapping.id, newPlan.localRelativePath, newPlan.remoteRelativePath,
-                        payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size
+                        payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size,
+                        oldLocalRelativePath = oldPlan.localRelativePath
                     ).let { repository.completeTask(it) }
                     return SyncRunResult.SUCCESS
                 }
@@ -1580,7 +1781,8 @@ class SyncEngine(
                 // 同时把旧索引改为冲突态，避免下次扫描把「旧文件丢失」当作本地删除同步到云端。
                 val conflictMarker = repository.getOrCreateEventMarkerTask(
                     spaceId, mapping.id, newPlan.localRelativePath, newPlan.remoteRelativePath,
-                    payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size
+                    payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size,
+                    oldLocalRelativePath = oldPlan.localRelativePath
                 )
                 repository.markTaskFailed(
                     conflictMarker, "LOCAL_PATH_CONFLICT", "新路径已存在不同内容的文件，未执行远端重命名"
@@ -1614,7 +1816,8 @@ class SyncEngine(
             repository.removeActiveTasksForPath(spaceId, mapping.id, newPlan.localRelativePath)
             repository.getOrCreateEventMarkerTask(
                 spaceId, mapping.id, newPlan.localRelativePath, newPlan.remoteRelativePath,
-                payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size
+                payload.fileId, event.revision, SyncTaskType.RENAME, size = oldIndex.size,
+                oldLocalRelativePath = oldPlan.localRelativePath
             ).let { repository.completeTask(it) }
             return SyncRunResult.SUCCESS
         } catch (e: CancellationException) {
