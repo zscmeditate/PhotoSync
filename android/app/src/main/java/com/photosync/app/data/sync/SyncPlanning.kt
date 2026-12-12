@@ -21,6 +21,9 @@ data class DownloadPathPlan(
 )
 
 object MediaFileFilter {
+    /** 重新入库时为原文件改名生成的同目录副本前缀：内容与原文件一致，不能被当作新增内容同步。 */
+    const val REINDEX_PREFIX = "photosync-reindex-"
+
     private val videoExtensions = setOf(
         "mp4", "mov", "mkv", "avi", "webm", "3gp", "mpeg", "mpg", "m4v"
     )

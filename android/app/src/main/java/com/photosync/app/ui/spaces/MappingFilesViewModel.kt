@@ -115,7 +115,7 @@ class MappingFilesViewModel(
         }
     }
 
-    /** 离开页面后仍在应用级作用域执行，同步直到重建结束才会重新获得运行机会。 */
+    /** 离开页面后仍在应用级作用域执行，同步直到重新入库结束才会重新获得运行机会。 */
     fun rebuildAllFiles() {
         if (_rebuildProgress.value != null || rebuildRunning.value) return
         _rebuildProgress.value = LocalRebuildProgress(LocalRebuildStage.WAITING_FOR_SYNC)
@@ -123,16 +123,16 @@ class MappingFilesViewModel(
             try {
                 val result = syncEngine.rebuildLocalFiles(mappingId) { _rebuildProgress.value = it }
                 val message = when {
-                    result.error != null -> "重建并统一时间失败：${result.error}"
-                    result.total == 0 -> "没有需要重建的文件"
+                    result.error != null -> "重新入库失败：${result.error}"
+                    result.total == 0 -> "没有需要重新入库的文件"
                     result.failures.isEmpty() ->
-                        "重建及时间统一完成：${result.rebuilt} 个文件，未产生同步任务"
+                        "重新入库完成：${result.rebuilt} 个文件，添加时间已更新为本次入库时刻"
                     else ->
-                        "已重建 ${result.rebuilt}/${result.total} 个文件，${result.failures.size} 个失败：${result.failures.first()}"
+                        "已重新入库 ${result.rebuilt}/${result.total} 个文件，${result.failures.size} 个失败：${result.failures.first()}"
                 }
                 _messages.emit(message)
             } catch (e: Exception) {
-                _messages.emit("重建并统一时间中断：${e.message ?: "未知错误"}")
+                _messages.emit("重新入库中断：${e.message ?: "未知错误"}")
             } finally {
                 _rebuildProgress.value = null
             }

@@ -501,12 +501,12 @@ fun FileStatusChip(status: String) {
 }
 
 fun formatFileSize(size: Long): String {
-    if (size < 1024) return "$size B"
+    if (size < 1000) return "$size B"
     val units = arrayOf("KB", "MB", "GB", "TB")
     var value = size.toDouble()
     var unit = -1
-    while (value >= 1024 && unit < units.lastIndex) {
-        value /= 1024
+    while (value >= 1000 && unit < units.lastIndex) {
+        value /= 1000
         unit++
     }
     return String.format(Locale.getDefault(), "%.1f %s", value, units[unit])

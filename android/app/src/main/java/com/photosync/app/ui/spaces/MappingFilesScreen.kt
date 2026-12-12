@@ -186,7 +186,7 @@ fun MappingFilesScreen(
                                     )
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                Text(if (rebuildActive) "正在重建并统一时间…" else "重建文件并统一时间")
+                                Text(if (rebuildActive) "正在重新入库并更新添加时间…" else "重新入库并更新添加时间")
                             }
                             if (rebuildActive) {
                                 val progress = rebuildProgress
@@ -204,12 +204,12 @@ fun MappingFilesScreen(
                                 Spacer(Modifier.height(6.dp))
                                 Text(
                                     text = when (progress?.stage) {
-                                        LocalRebuildStage.WAITING_FOR_SYNC -> "等待当前同步结束，随后开始重建…"
+                                        LocalRebuildStage.WAITING_FOR_SYNC -> "等待当前同步结束，随后开始重新入库…"
                                         LocalRebuildStage.SCANNING ->
                                             "正在扫描：${progress.currentFileName.ifEmpty { "准备中…" }}"
                                         LocalRebuildStage.COPYING ->
                                             "已处理 ${progress.completed}/${progress.total} · ${progress.currentFileName}"
-                                        null -> "正在准备重建及时间统一…"
+                                        null -> "正在准备重新入库…"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = OnSurfaceMuted,
@@ -283,9 +283,9 @@ fun MappingFilesScreen(
 
     if (showRebuildConfirm) {
         ConfirmBottomSheet(
-            title = "重建文件并统一时间",
-            message = "请先让各设备同步到最新版本。若存在未同步文件、待执行或失败任务、待确认删除，操作会在复制前停止。操作会逐个复制本空间目录中的文件，将 JPEG、PNG、WebP 的拍摄、数字化和修改时间，以及所有文件的文件修改时间统一为执行当天的本地 08:00，再删除原文件并恢复原来的路径和文件名；其他格式的内容保持原样。操作期间禁止同步运行，操作本身不会创建同步任务。请确保目录有足够的临时空间，且不要从其他应用修改这些文件。",
-            confirmText = "开始重建",
+            title = "重新入库并统一添加时间",
+            message = "请先让各设备同步到最新版本。若存在未同步文件、待执行或失败任务、待确认删除，操作会在复制前停止。操作会逐个复制本空间目录中的文件并校验内容，再让系统媒体库重新收录，使相册的「添加时间」更新为本次入库时刻，同时把文件修改时间统一为执行当天的本地 08:00。文件内容、文件名和校验值都保持不变，也不会创建同步任务。仅支持 Android 11 及以上、位于内部存储或 SD 卡的目录；操作期间禁止同步运行，请确保目录有足够的临时空间，且不要从其他应用修改这些文件。",
+            confirmText = "开始重新入库",
             onConfirm = viewModel::rebuildAllFiles,
             onDismiss = { showRebuildConfirm = false }
         )

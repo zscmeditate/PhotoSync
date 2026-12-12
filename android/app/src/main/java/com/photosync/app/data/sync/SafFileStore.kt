@@ -2,17 +2,20 @@ package com.photosync.app.data.sync
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
-import androidx.exifinterface.media.ExifInterface
 import com.photosync.app.data.local.LocalFileIndex
 import com.photosync.app.data.local.LocalFolderMapping
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
@@ -22,11 +25,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
 import kotlin.math.min
 
 class SafFileException(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -37,7 +37,7 @@ data class LocalContentDigest(
     val sha256: String
 )
 
-data class RebuiltLocalFile(
+data class ReindexedLocalFile(
     val document: DocumentFile,
     val digest: LocalContentDigest
 )
@@ -194,19 +194,24 @@ class SafFileStore(private val context: Context) {
     }
 
     /**
-     * 在同目录生成副本，先校验复制内容，再统一可写时间戳并重新计算摘要。
-     * 所有写入成功后才删除原文件并恢复为原文件名，准备阶段的失败不会改动源文件。
+     * 让系统媒体库重新收录该文件，把「添加时间」更新为本次入库时刻。
+     *
+     * 原文件先改名为同目录副本，再把内容复制回原文件名并逐字节校验；副本入库后删除旧副本。
+     * 文件内容、文件名与 SHA-256 都保持不变，改变的只有媒体库记录与文件修改时间。
+     *
+     * 依赖 Android 11+ 的 MediaProvider FUSE 行为：SAF 重命名/删除会同步维护媒体库记录，
+     * 未入库的文件不允许重命名，因此「先确认原文件已入库、成功后删除旧副本」的顺序不能调整。
      */
-    suspend fun rebuildWithVerifiedCopy(
+    suspend fun reindexWithVerifiedCopy(
         mapping: LocalFolderMapping,
         localRelativePath: String,
         expectedSize: Long,
         expectedSha256: String?,
         normalizedAt: Long
-    ): RebuiltLocalFile = withContext(Dispatchers.IO) {
+    ): ReindexedLocalFile = withContext(Dispatchers.IO) {
         val src = findTarget(mapping, localRelativePath)
-            ?: throw SafFileException("待重建文件不存在：$localRelativePath")
-        if (!src.isFile) throw SafFileException("待重建路径不是文件：$localRelativePath")
+            ?: throw SafFileException("待重新入库的文件不存在：$localRelativePath")
+        if (!src.isFile) throw SafFileException("待重新入库路径不是文件：$localRelativePath")
         val segments = validatedSegments(localRelativePath)
         val fileName = segments.last()
         val parentPath = segments.dropLast(1).joinToString("/")
@@ -214,138 +219,86 @@ class SafFileStore(private val context: Context) {
             resolveRoot(mapping)
         } else {
             findTarget(mapping, parentPath)?.takeIf { it.isDirectory }
-                ?: throw SafFileException("待重建文件的父目录不存在：$parentPath")
+                ?: throw SafFileException("待重新入库文件的父目录不存在：$parentPath")
         }
-        val tempName = ".photosync-rebuild-${java.util.UUID.randomUUID()}.tmp"
-        val (temp, copiedDigest) = copyStream(src, parent, tempName)
+
+        // 未入库的文件不允许重命名，先确保原文件已有媒体库记录。
+        if (scanMediaStore(src) == null) {
+            throw SafFileException("系统媒体库未收录该文件：$localRelativePath")
+        }
+        val tempName = MediaFileFilter.REINDEX_PREFIX + fileName
+        parent.visibleChild(tempName, tempName)?.let { stale ->
+            if (!stale.delete()) throw SafFileException("无法清理上次中断留下的入库副本：$tempName")
+        }
+        if (!src.renameTo(tempName)) {
+            throw SafFileException("重命名原文件失败：$localRelativePath")
+        }
         try {
-            if (digest(temp) != copiedDigest) {
-                throw ContentVerificationException("副本内容校验失败，原文件未改动：$localRelativePath")
+            val (copy, copiedDigest) = copyStream(src, parent, fileName)
+            try {
+                if (digest(copy) != copiedDigest) {
+                    throw ContentVerificationException("副本内容校验失败：$localRelativePath")
+                }
+                if (copiedDigest.size != expectedSize ||
+                    (!expectedSha256.isNullOrBlank() &&
+                        !copiedDigest.sha256.equals(expectedSha256, ignoreCase = true))
+                ) {
+                    throw ContentVerificationException("文件在扫描后发生变化：$localRelativePath")
+                }
+                setFilesystemLastModified(copy, normalizedAt)
+                // 复制件入库：新的媒体库记录会把添加时间记为当前时刻。
+                if (scanMediaStore(copy) == null) {
+                    throw SafFileException("系统媒体库未能收录复制件：$localRelativePath")
+                }
+                // 旧副本入库后删除，旧记录随之消失，最终只保留原名的新记录。
+                if (!src.delete()) throw SafFileException("删除入库前的副本失败：$tempName")
+                ReindexedLocalFile(copy, copiedDigest)
+            } catch (e: Exception) {
+                runCatching { copy.delete() }
+                throw e
             }
-            if (copiedDigest.size != expectedSize ||
-                (!expectedSha256.isNullOrBlank() && !copiedDigest.sha256.equals(expectedSha256, ignoreCase = true))
-            ) {
-                throw ContentVerificationException("文件在扫描后发生变化，原文件未改动：$localRelativePath")
-            }
-            normalizeExifTimestamps(temp, fileName, src.type, normalizedAt)
-            val verifiedDigest = digest(temp)
-            // 原地改写原文件：保留同一个 inode 与 MediaStore 行，date_added 不会被重置为当前时间。
-            rewriteInPlace(src, temp, verifiedDigest)
-            // 通过 SAF 授予的文件描述符设置修改时间，绕过 FUSE 对路径级 setLastModified 的拦截。
-            setFilesystemLastModified(src, normalizedAt)
-            RebuiltLocalFile(src, verifiedDigest)
         } catch (e: Exception) {
-            temp.delete()
+            // 失败时恢复原文件名；恢复失败则保留副本，由后续扫描的修复逻辑改名回去。
+            runCatching { src.renameTo(fileName) }
             throw e
-        } finally {
-            temp.delete()
         }
     }
 
-    /** 统一可写 EXIF 时间；无法可靠重写的格式不改动，保持原始字节一致。 */
-    private fun normalizeExifTimestamps(
-        document: DocumentFile,
-        originalFileName: String,
-        mimeType: String?,
-        normalizedAt: Long
-    ) {
-        val extension = originalFileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val supported = mimeType?.lowercase(Locale.ROOT) in setOf("image/jpeg", "image/png", "image/webp") ||
-            extension in setOf("jpg", "jpeg", "png", "webp")
-        if (!supported) return
-
-        val dateTime = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(normalizedAt))
-        try {
-            val descriptor = context.contentResolver.openFileDescriptor(document.uri, "rw")
-                ?: throw SafFileException("无法打开图片以写入时间：$originalFileName")
-            descriptor.use {
-                val exif = ExifInterface(it.fileDescriptor)
-                exif.setAttribute(ExifInterface.TAG_DATETIME, dateTime)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dateTime)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dateTime)
-                // 去掉子秒与时区偏移，保证不同设备写入完全相同的文本值。
-                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME, null)
-                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, null)
-                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, null)
-                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, null)
-                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, null)
-                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, null)
-                if (exif.getAttribute(ExifInterface.TAG_GPS_DATESTAMP) != null ||
-                    exif.getAttribute(ExifInterface.TAG_GPS_TIMESTAMP) != null
-                ) {
-                    val calendar = Calendar.getInstance().apply { timeInMillis = normalizedAt }
-                    exif.setAttribute(
-                        ExifInterface.TAG_GPS_DATESTAMP,
-                        SimpleDateFormat("yyyy:MM:dd", Locale.US).format(Date(normalizedAt))
-                    )
-                    exif.setAttribute(
-                        ExifInterface.TAG_GPS_TIMESTAMP,
-                        "${calendar.get(Calendar.HOUR_OF_DAY)}/1,${calendar.get(Calendar.MINUTE)}/1,${calendar.get(Calendar.SECOND)}/1"
-                    )
-                }
-                exif.saveAttributes()
-            }
-        } catch (e: SecurityException) {
-            throw FolderAccessException("写入图片时间时授权失效")
-        } catch (e: Exception) {
-            throw SafFileException("无法统一图片拍摄或修改时间：$originalFileName", e)
-        }
+    /** 重新入库依赖 Android 11+ 的 FUSE 行为，且目录必须位于系统媒体库扫描范围内。 */
+    fun canReindexInMediaStore(mapping: LocalFolderMapping): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        return physicalFile(resolveRoot(mapping)) != null
     }
 
     /**
-     * 保持原文件的 inode 不变，把已校验的副本内容覆盖写回。这样 MediaStore 行与 date_added
-     * 都不会被重置；写入使用 rwt 模式（不截断），最后按实际长度 ftruncate。
+     * 请求系统媒体库扫描文件，返回入库后的内容 URI。
+     * 不在媒体库扫描范围内时返回 null；扫描超时同样返回 null，由调用方按失败处理。
      */
-    private fun rewriteInPlace(target: DocumentFile, source: DocumentFile, expected: LocalContentDigest) {
-        val resolver = context.contentResolver
-        val output = try {
-            resolver.openOutputStream(target.uri, "rwt")
-        } catch (e: SecurityException) {
-            throw FolderAccessException("原地改写文件时授权失效：${target.name.orEmpty()}")
-        } catch (e: Exception) {
-            throw SafFileException("无法原地打开文件：${target.name.orEmpty()}", e)
-        } ?: throw SafFileException("无法原地打开文件：${target.name.orEmpty()}")
-        val digest = MessageDigest.getInstance("SHA-256")
-        var size = 0L
-        output.use { stream ->
-            openInput(source).use { input ->
-                val buffer = ByteArray(BUFFER_SIZE)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    if (count > 0) {
-                        stream.write(buffer, 0, count)
-                        digest.update(buffer, 0, count)
-                        size += count
+    private suspend fun scanMediaStore(document: DocumentFile): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val file = physicalFile(document) ?: return null
+        return try {
+            withTimeoutOrNull(SCAN_TIMEOUT_MS) {
+                suspendCancellableCoroutine { continuation ->
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(file.absolutePath),
+                        null
+                    ) { _, uri ->
+                        if (continuation.isActive) continuation.resume(uri)
                     }
                 }
-                stream.flush()
             }
-        }
-        val written = LocalContentDigest(size, digest.hex())
-        if (written != expected) {
-            throw ContentVerificationException("原地改写后内容校验失败：${target.name.orEmpty()}")
-        }
-        // 新内容可能比原文件短，截断到实际长度。
-        if (written.size < target.length()) {
-            val pfd = try {
-                resolver.openFileDescriptor(target.uri, "rw")
-            } catch (_: Exception) {
-                null
-            }
-            pfd?.use {
-                try {
-                    android.system.Os.ftruncate(it.fileDescriptor, written.size)
-                } catch (_: Exception) {
-                    // 部分 Provider 不支持 ftruncate，忽略；文件尾部残留会被后续扫描通过大小差异识别。
-                }
-            }
+        } catch (e: SecurityException) {
+            throw FolderAccessException("请求系统重新收录文件时授权失效：${document.name.orEmpty()}")
+        } catch (e: Exception) {
+            throw SafFileException("请求系统重新收录文件失败：${document.name.orEmpty()}", e)
         }
     }
 
     /**
      * 媒体文件在 FUSE 下路径级 setLastModified 可能被拒绝，因此不作为硬失败条件；
-     * 尽力尝试物理文件与 DocumentsProvider 两种方式，至少保留 EXIF 时间与原地 inode。
+     * 尽力尝试物理文件与 DocumentsProvider 两种方式，让媒体库记录的修改时间保持一致。
      */
     private fun setFilesystemLastModified(document: DocumentFile, normalizedAt: Long) {
         val file = physicalFile(document)
@@ -770,6 +723,9 @@ class SafFileStore(private val context: Context) {
 
         /** 下载进度上报步长：每写入 256KB 更新一次任务进度 */
         const val PROGRESS_REPORT_STEP = 256L * 1024L
+
+        /** 等待系统媒体库扫描回调的上限；超时按未入库处理 */
+        const val SCAN_TIMEOUT_MS = 15_000L
     }
 }
 

@@ -238,15 +238,16 @@ class SyncEngine(
 
 
     /**
-     * 将目录中的全部文件复制、统一时间戳、校验后替换原文件。整个操作持有同步互斥锁，
-     * 不扫描差异、不创建同步任务；成功替换后写回副本元数据，使后续扫描使用重建后的基线。
+     * 逐个让系统媒体库重新收录目录中的文件，把「添加时间」更新为本次入库时刻。
+     * 每个文件先复制并逐字节校验再替换，文件名与 SHA-256 保持不变；不扫描差异、不创建同步任务。
+     * 整个操作持有同步互斥锁，成功替换后写回副本元数据，使后续扫描使用重新入库后的基线。
      */
     suspend fun rebuildLocalFiles(
         mappingId: String,
         onProgress: (LocalRebuildProgress) -> Unit = {}
     ): LocalRebuildResult {
         if (!rebuildMutex.tryLock()) {
-            return LocalRebuildResult(error = "已有文件重建操作正在进行")
+            return LocalRebuildResult(error = "已有重新入库操作正在进行")
         }
         _rebuildingMappingIds.update { it + mappingId }
         try {
@@ -254,6 +255,11 @@ class SyncEngine(
             return syncMutex.withLock {
                 val mapping = repository.mapping(mappingId)
                     ?: return@withLock LocalRebuildResult(error = "本地目录映射不存在")
+                if (!fileStore.canReindexInMediaStore(mapping)) {
+                    return@withLock LocalRebuildResult(
+                        error = "当前系统或目录不支持重新入库：需要 Android 11 及以上，且目录位于内部存储或 SD 卡"
+                    )
+                }
                 val scannedFiles = try {
                     folderScanner.scan(mapping) { progress ->
                         onProgress(
@@ -289,7 +295,8 @@ class SyncEngine(
                 val filesToRebuild = scannedFiles.sortedBy { file ->
                     if (MediaFileFilter.isVideo(file.fileName)) 0 else 1
                 }
-                // 整批共用执行当天的本地 08:00，避免跨午夜或逐文件计算产生不同时间。
+                // 整批共用执行当天的本地 08:00，用作统一的文件修改时间；
+                // 相册的「添加时间」由系统入库时刻决定，不在这里设定。
                 val normalizedAt = LocalDate.now()
                     .atTime(8, 0)
                     .atZone(ZoneId.systemDefault())
@@ -313,21 +320,18 @@ class SyncEngine(
                         LocalRebuildPreflight.validateFile(baseline, scannedFile)?.let { error ->
                             throw SafFileException(error)
                         }
-                        val rebuilt = fileStore.rebuildWithVerifiedCopy(
+                        val reindexed = fileStore.reindexWithVerifiedCopy(
                             mapping = mapping,
                             localRelativePath = scannedFile.relativePath,
                             expectedSize = scannedFile.size,
                             expectedSha256 = scannedFile.sha256,
                             normalizedAt = normalizedAt
                         )
-                        // 复制源与已同步基线一致，记录归一化后的真实内容，后续扫描不会误判修改。
+                        // 复制件与原基线逐字节一致：只刷新文档 URI 与统一后的修改时间，摘要保持不变。
                         repository.saveFile(
                             baseline.copy(
-                                size = rebuilt.digest.size,
                                 modifiedAt = normalizedAt,
-                                // 大文件扫描规则不计算哈希，保持 null；其他文件记录归一化后的真实摘要。
-                                sha256 = if (scannedFile.sha256 == null) null else rebuilt.digest.sha256,
-                                docUri = rebuilt.document.uri.toString(),
+                                docUri = reindexed.document.uri.toString(),
                                 lastScannedAt = scannedFile.lastScannedAt
                             )
                         )
