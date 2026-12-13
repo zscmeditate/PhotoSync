@@ -75,6 +75,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
@@ -156,8 +157,11 @@ fun SpaceDetailScreen(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
-    // 进入页面即拉取云端存储统计，供「回收站 / 云端目录」卡片展示数量与大小
-    LaunchedEffect(spaceId) { viewModel.loadStorageStats() }
+    // 进入页面以及每次回到前台都重新拉取云端存储统计，避免显示其他设备同步前的旧数据
+    LifecycleResumeEffect(spaceId) {
+        viewModel.loadStorageStats()
+        onPauseOrDispose { }
+    }
 
     val filteredTasks = remember(tasks, taskFilter) {
         tasks

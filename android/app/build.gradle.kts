@@ -49,11 +49,14 @@ android {
         versionName = appVersionName
     }
 
-    // 统一签名：使用项目内置的 debug.keystore（默认密码 android），
-    // 保证任意电脑打包出的 debug 包签名一致，可直接覆盖安装。
+    // 统一签名：使用项目内置的 debug.keystore，保证任意电脑打包出的 debug 包签名一致，可直接覆盖安装。
+    // 密码与别名通过本机 gradle 属性提供，避免把凭据写进仓库。
     signingConfigs {
         getByName("debug") {
             storeFile = file("debug.keystore")
+            storePassword = project.findProperty("photosync.debug.storePassword") as String? ?: "android"
+            keyAlias = project.findProperty("photosync.debug.keyAlias") as String? ?: "androiddebugkey"
+            keyPassword = project.findProperty("photosync.debug.keyPassword") as String? ?: "android"
         }
     }
 

@@ -29,6 +29,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -350,6 +352,20 @@ class SpaceDetailViewModel(
 
     init {
         refresh()
+        // 同步结束后自动刷新「云端目录」统计，避免停留在同步前的数量与占用。
+        viewModelScope.launch {
+            var synced = false
+            combine(syncing, backgroundSyncing) { manual, background -> manual || background }
+                .distinctUntilChanged()
+                .collect { active ->
+                    if (active) {
+                        synced = true
+                    } else if (synced) {
+                        synced = false
+                        loadStorageStats()
+                    }
+                }
+        }
     }
 
     fun refresh() {
