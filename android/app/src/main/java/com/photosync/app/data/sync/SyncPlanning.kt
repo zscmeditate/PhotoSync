@@ -391,9 +391,9 @@ object LocalRebuildPreflight {
     }
 
     fun validateFile(oldFile: LocalFileIndex, newFile: LocalFileIndex): String? {
-        if (oldFile.status != FileSyncStatus.SYNCED || oldFile.remoteFileId.isNullOrBlank() ||
-            (oldFile.remoteVersion ?: 0) <= 0
-        ) {
+        // 只要求「已同步且已关联云端」：重建只依赖本地内容基线，不依赖 remoteVersion。
+        // 历史下载任务可能没记录版本号（remoteVersion 为空），不应因此永远无法重新入库。
+        if (oldFile.status != FileSyncStatus.SYNCED || oldFile.remoteFileId.isNullOrBlank()) {
             return "${newFile.relativePath} 尚未完成同步"
         }
         if (oldFile.size != newFile.size) return "${newFile.relativePath} 在同步后已发生变化"

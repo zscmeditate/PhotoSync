@@ -167,6 +167,12 @@ class LocalChangeDetectorTest {
     }
 
     @Test
+    fun rebuildPreflight_acceptsSyncedFileWithoutRemoteVersion() {
+        val old = listOf(index("a.jpg", remoteFileId = "f1", remoteVersion = null))
+        assertEquals(null, LocalRebuildPreflight.validate(old, listOf(index("a.jpg"))))
+    }
+
+    @Test
     fun rebuildPreflight_rejectsPendingOrUnindexedFiles() {
         val pending = index("a.jpg", status = FileSyncStatus.PENDING_UPLOAD)
         assertTrue(LocalRebuildPreflight.validate(listOf(pending), listOf(index("a.jpg"))) != null)

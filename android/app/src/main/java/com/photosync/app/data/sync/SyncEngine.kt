@@ -608,6 +608,8 @@ class SyncEngine(
             is ApiResult.Failure -> return if (result.isNetwork) SyncRunResult.RETRY else SyncRunResult.SUCCESS
             is ApiResult.Success -> result.data.remoteFiles
         }
+        // 顺手修复历史下载未记录版本号的索引行，否则这些文件会一直无法重新入库。
+        repository.repairMissingRemoteVersions(mapping.id, remote)
         if (remote.isEmpty()) return SyncRunResult.SUCCESS
         val activePaths = repository.activeRemotePaths(mapping.spaceId).toHashSet()
         // 待确认删除的文件仍存在于云端，但本地已移走，不能再下载回来。
@@ -1204,7 +1206,8 @@ class SyncEngine(
                 objectId = payload.objectId,
                 size = DecimalContract.long(sizeRaw, "event.payload.size"),
                 sha256 = expectedSha256,
-                revision = event.revision
+                revision = event.revision,
+                baseVersion = payload.version
             )
         } catch (e: CancellationException) {
             throw e
@@ -1372,7 +1375,8 @@ class SyncEngine(
                 objectId = payload.objectId,
                 size = expectedSize,
                 sha256 = expectedSha256,
-                revision = event.revision
+                revision = event.revision,
+                baseVersion = payload.version
             )
             if (task.state == SyncTaskState.COMPLETED) return SyncRunResult.SUCCESS
             if (task.state == SyncTaskState.FAILED) return SyncRunResult.FAILURE

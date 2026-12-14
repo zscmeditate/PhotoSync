@@ -645,6 +645,33 @@ class SyncRepository(
         }
     }
 
+    /**
+     * 补齐历史下载任务未记录版本号留下的「已同步但没有 remoteVersion」索引。
+     * 只有云端同一 fileId、大小与摘要都与本地一致时才补写，避免把云端新版本号
+     * 安到本地旧内容上，导致后续覆盖上传用错 baseVersion。
+     */
+    suspend fun repairMissingRemoteVersions(mappingId: String, remoteFiles: List<RemoteFileDto>) {
+        if (remoteFiles.isEmpty()) return
+        val remoteByPath = remoteFiles.associateBy { it.relativePath }
+        database.withTransaction {
+            val localFiles = fileDao.getByMapping(mappingId)
+            if (localFiles.isEmpty()) return@withTransaction
+            for (local in localFiles) {
+                if (local.status != FileSyncStatus.SYNCED) continue
+                val fileId = local.remoteFileId ?: continue
+                if ((local.remoteVersion ?: 0) > 0) continue
+                val remote = remoteByPath[local.relativePath] ?: continue
+                if (remote.fileId != fileId || remote.size != local.size) continue
+                val localSha = local.sha256
+                val remoteSha = remote.sha256
+                if (!localSha.isNullOrBlank() && !remoteSha.isNullOrBlank() &&
+                    !localSha.equals(remoteSha, ignoreCase = true)
+                ) continue
+                fileDao.upsert(local.copy(remoteVersion = remote.version))
+            }
+        }
+    }
+
     private suspend fun markIndexPendingUpload(mappingId: String, relativePath: String) {
         fileDao.getByPath(mappingId, relativePath)?.let { old ->
             if (old.status != FileSyncStatus.PENDING_UPLOAD) {
@@ -662,9 +689,21 @@ class SyncRepository(
         objectId: String,
         size: Long,
         sha256: String,
-        revision: String
+        revision: String,
+        baseVersion: Int? = null
     ): LocalSyncTask {
-        taskForEvent(spaceId, revision)?.let { return it }
+        taskForEvent(spaceId, revision)?.let { existing ->
+            // 旧版本建的任务没记录云端版本：补齐，下载完成后索引才能写入正确的 remoteVersion。
+            if (existing.baseVersion == null && baseVersion != null) {
+                val patched = existing.copy(
+                    baseVersion = baseVersion,
+                    updatedAt = System.currentTimeMillis()
+                )
+                taskDao.upsert(patched)
+                return patched
+            }
+            return existing
+        }
         val now = System.currentTimeMillis()
         val task = LocalSyncTask(
             id = UUID.randomUUID().toString(),
@@ -678,6 +717,7 @@ class SyncRepository(
             objectId = objectId,
             size = size,
             sha256 = sha256,
+            baseVersion = baseVersion,
             operationId = "",
             eventRevision = revision,
             createdAt = now,
