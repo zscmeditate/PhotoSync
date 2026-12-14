@@ -37,6 +37,18 @@ tasks.configureEach {
     }
 }
 
+// key 与密码都不随仓库分发：从本机 C:/key 与 C:/pass.txt 读取，换电脑时手动拷贝这两个文件。
+// pass.txt 首行即 keystore 密码（store 与 key 共用）。
+val keystoreFile = file("C:/key")
+val keystorePassword: String = run {
+    val passFile = file("C:/pass.txt")
+    if (!passFile.isFile) {
+        throw GradleException("缺少签名密码：请把 keystore 密码写入 ${passFile.path} 的首行")
+    }
+    passFile.readLines().firstOrNull { it.isNotBlank() }?.trim()
+        ?: throw GradleException("${passFile.path} 内容为空，请在第一行写入 keystore 密码")
+}
+
 android {
     namespace = "com.photosync.app"
     compileSdk = 35
@@ -49,23 +61,23 @@ android {
         versionName = appVersionName
     }
 
-    // 统一签名：使用项目内置的 debug.keystore，保证任意电脑打包出的 debug 包签名一致，可直接覆盖安装。
-    // 密码与别名通过本机 gradle 属性提供，避免把凭据写进仓库。
+    // 统一签名：debug 与 release 都用本机固定位置的 key（C:/key）签名，换电脑时手动把 key 与 pass.txt 拷到 C 盘根目录。
     signingConfigs {
-        getByName("debug") {
-            storeFile = file("debug.keystore")
-            storePassword = project.findProperty("photosync.debug.storePassword") as String? ?: "android"
-            keyAlias = project.findProperty("photosync.debug.keyAlias") as String? ?: "androiddebugkey"
-            keyPassword = project.findProperty("photosync.debug.keyPassword") as String? ?: "android"
+        create("photosync") {
+            storeFile = keystoreFile
+            storePassword = keystorePassword
+            keyAlias = project.findProperty("photosync.key.alias") as String? ?: "key"
+            keyPassword = keystorePassword
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("photosync")
         }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("photosync")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
