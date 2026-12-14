@@ -1,6 +1,5 @@
 package com.photosync.app.ui.spaces
 
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,7 +12,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedTextField
@@ -21,7 +19,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -29,6 +26,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.photosync.app.PhotoSyncApp
 import com.photosync.app.ui.components.ErrorBanner
+import com.photosync.app.ui.components.LoadingOverlay
 import com.photosync.app.ui.components.PrimaryButton
 import com.photosync.app.ui.components.appTextFieldColors
 import com.photosync.app.ui.theme.OnSurfaceMuted
@@ -51,11 +49,7 @@ fun SpaceEditScreen(
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
         SpacePageHeader(title = if (spaceId == null) "创建同步空间" else "编辑同步空间", onBack = onBack)
-        if (state.loading) {
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-        } else {
+        if (!state.loading) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -134,5 +128,6 @@ fun SpaceEditScreen(
                 Spacer(Modifier.height(24.dp))
             }
         }
+        LoadingOverlay(visible = state.loading, message = "正在加载空间…")
     }
 }

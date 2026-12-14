@@ -9,9 +9,6 @@ import java.util.Locale
 
 class SyncPlanningException(message: String) : IllegalArgumentException(message)
 
-/** 映射根目录下的本地恢复区（应用内部目录），扫描时必须忽略。 */
-internal const val LOCAL_TRASH_DIR_NAME = ".photosync-trash"
-
 data class SyncMappingRule(
     val id: String,
     val onlyMedia: Boolean
@@ -54,9 +51,11 @@ object MediaFileFilter {
     fun isSystemTrashed(name: String): Boolean =
         name.trim().startsWith(".trashed-", ignoreCase = true)
 
-    /** 系统回收站目录（不同 ROM 大小写不一），整个目录跳过。 */
+    /** 系统回收站目录（不同 ROM 大小写不一），整个目录跳过；`.photosync-trash` 为旧版本遗留的恢复区。 */
     fun isSystemTrashDir(name: String): Boolean =
-        name.trim().equals(".Trash", ignoreCase = true) || name.trim().equals(".trash", ignoreCase = true)
+        name.trim().equals(".Trash", ignoreCase = true) ||
+            name.trim().equals(".trash", ignoreCase = true) ||
+            name.trim() == ".photosync-trash"
 
     /**
      * 任一段是系统回收站条目或目录时为 true。
@@ -379,6 +378,83 @@ object DecimalContract {
     fun requireSha256(raw: String): String {
         if (!sha256.matches(raw)) throw SyncPlanningException("sha256 必须是 64 位十六进制字符串")
         return raw.lowercase(Locale.ROOT)
+    }
+}
+
+/**
+ * 本地已消失、但尚未确认删除的已同步文件（上一轮扫描留下的候选）。
+ * 只保留恢复差异检测所需的最小字段：远端关联 + 内容指纹，用于下一轮配对改名。
+ */
+data class DeferredDeletion(
+    val mappingId: String,
+    val relativePath: String,
+    val fileName: String,
+    val size: Long,
+    val modifiedAt: Long,
+    val sha256: String?,
+    val docUri: String,
+    val fileId: String,
+    val remoteVersion: Int?,
+    val detectedAt: Long
+)
+
+/**
+ * 把延迟确认删除的候选项并入差异基线。
+ * 未并入时，上一轮消失的文件在本轮基线与新索引里都不存在，改名只能表现为「新增上传」，
+ * 而旧路径会再次被判为删除；并入后旧路径仍保有 remoteFileId，同内容的新文件名即可配对为改名。
+ * 路径已重新出现在索引中的候选不参与合并（文件已回来，以真实索引为准）。
+ */
+object DeferredDeletionBaseline {
+    fun merge(index: List<LocalFileIndex>, deferred: List<DeferredDeletion>): List<LocalFileIndex> {
+        if (deferred.isEmpty()) return index
+        val indexed = index.mapTo(HashSet()) { it.relativePath }
+        val restored = deferred.filter { it.relativePath !in indexed }.map { candidate ->
+            LocalFileIndex(
+                mappingId = candidate.mappingId,
+                relativePath = candidate.relativePath,
+                fileName = candidate.fileName,
+                size = candidate.size,
+                modifiedAt = candidate.modifiedAt,
+                sha256 = candidate.sha256,
+                docUri = candidate.docUri,
+                status = FileSyncStatus.SYNCED,
+                lastScannedAt = candidate.detectedAt,
+                remoteFileId = candidate.fileId,
+                remoteVersion = candidate.remoteVersion
+            )
+        }
+        return index + restored
+    }
+}
+
+/**
+ * 下载前复用本地已有内容：同一映射目录下若已存在 SHA-256 与大小完全一致的文件，
+ * 复制一份到目标路径即可，省掉一次网络传输。
+ * 大小与摘要同时相同的文件内容必然一致（不同文件恰好碰撞的概率可以忽略），
+ * 复制完成后仍会复算摘要做最终校验，不符则回退正常下载。
+ */
+object LocalContentReuse {
+
+    fun findSource(
+        index: List<LocalFileIndex>,
+        targetRelativePath: String,
+        sha256: String?,
+        size: Long
+    ): LocalFileIndex? {
+        val expected = sha256?.trim().orEmpty()
+        if (expected.isEmpty()) return null
+        val targetParent = targetRelativePath.substringBeforeLast('/', "")
+        return index.asSequence()
+            .filter { it.relativePath != targetRelativePath }
+            // 待下载行的 sha 是云端期望值、本地尚无文件，不能作为复用源
+            .filter { it.status != FileSyncStatus.PENDING_DOWNLOAD }
+            .filter { it.size == size && it.sha256?.trim().equals(expected, ignoreCase = true) }
+            .sortedWith(
+                compareBy<LocalFileIndex> {
+                    if (it.relativePath.substringBeforeLast('/', "") == targetParent) 0 else 1
+                }.thenBy { it.relativePath }
+            )
+            .firstOrNull()
     }
 }
 

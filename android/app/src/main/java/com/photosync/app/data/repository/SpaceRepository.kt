@@ -32,6 +32,8 @@ import com.photosync.app.data.remote.apiCall
 import com.photosync.app.data.sync.FolderAccessException
 import com.photosync.app.data.sync.FolderScanProgress
 import com.photosync.app.data.sync.FolderScanner
+import com.photosync.app.data.sync.SystemTrashCleanupResult
+import com.photosync.app.data.sync.SystemTrashSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -75,6 +77,7 @@ class SpaceRepository(
     private val syncTaskDao = database.localSyncTaskDao()
     private val syncCursorDao = database.localSyncCursorDao()
     private val pendingDeletionDao = database.localPendingDeletionDao()
+    private val deletionCandidateDao = database.localDeletionCandidateDao()
 
     /** 全部空间：包含本机尚未加入（role=none）的空间，同步空间列表用于展示并申请加入 */
     val allSpaces: Flow<List<LocalSpace>> = spaceDao.observeAll()
@@ -346,6 +349,7 @@ class SpaceRepository(
                             fileDao.clearByMapping(stale.id)
                             syncTaskDao.deleteByMapping(stale.id)
                             pendingDeletionDao.deleteByMapping(stale.id)
+                            deletionCandidateDao.deleteByMapping(stale.id)
                             mappingDao.deleteById(stale.id)
                         }
                     result.data.mappings.forEach { remote ->
@@ -389,6 +393,7 @@ class SpaceRepository(
                         syncTaskDao.deleteBySpace(spaceId)
                         syncCursorDao.deleteBySpace(spaceId)
                         pendingDeletionDao.deleteBySpace(spaceId)
+                        deletionCandidateDao.deleteBySpace(spaceId)
                     }
                     pendingBindingStore.clear(spaceId)
                 }
@@ -574,6 +579,7 @@ class SpaceRepository(
         syncTaskDao.deleteBySpace(spaceId)
         syncCursorDao.deleteBySpace(spaceId)
         pendingDeletionDao.deleteBySpace(spaceId)
+        deletionCandidateDao.deleteBySpace(spaceId)
         mappingDao.deleteBySpaceId(spaceId)
         spaceDao.deleteById(spaceId)
     }
@@ -696,6 +702,8 @@ class SpaceRepository(
                 database.withTransaction {
                     fileDao.clearByMapping(mapping.id)
                     syncTaskDao.deleteByMapping(mapping.id)
+                    // 重新绑定目录后索引整体重建，旧的延迟删除候选已无意义。
+                    deletionCandidateDao.deleteByMapping(mapping.id)
                     mappingDao.upsert(
                         mapping.copy(
                             treeUri = treeUri,
@@ -776,6 +784,39 @@ class SpaceRepository(
             throw e
         }
         return ApiResult.Success(files)
+    }
+
+    /** 盘点本目录下 `.trashed-` 前缀的系统回收站条目数量与占用。 */
+    suspend fun summarizeSystemTrashed(mappingId: String): ApiResult<SystemTrashSummary> {
+        val mapping = mappingDao.getById(mappingId)
+            ?: return ApiResult.Failure("MAPPING_NOT_FOUND", "本地目录映射不存在")
+        return try {
+            ApiResult.Success(folderScanner.summarizeSystemTrashed(mapping))
+        } catch (e: FolderAccessException) {
+            ApiResult.Failure("ACCESS_REVOKED", e.message ?: "本地目录授权已失效")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ApiResult.Failure("SCAN_ERROR", e.message ?: "扫描本地目录失败")
+        }
+    }
+
+    /** 彻底删除本目录下的系统回收站条目，并清掉这些路径可能残留的本地索引。 */
+    suspend fun cleanSystemTrashed(mappingId: String): ApiResult<SystemTrashCleanupResult> {
+        val mapping = mappingDao.getById(mappingId)
+            ?: return ApiResult.Failure("MAPPING_NOT_FOUND", "本地目录映射不存在")
+        val result = try {
+            folderScanner.deleteSystemTrashed(mapping)
+        } catch (e: FolderAccessException) {
+            return ApiResult.Failure("ACCESS_REVOKED", e.message ?: "本地目录授权已失效")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return ApiResult.Failure("SCAN_ERROR", e.message ?: "清理回收站文件失败")
+        }
+        // 回收站条目本就不参与同步，这里只清理历史版本可能留下的索引行，避免被误判为本地删除。
+        result.deletedPaths.forEach { path -> fileDao.deleteByPath(mappingId, path) }
+        return ApiResult.Success(result)
     }
 
     suspend fun scanMapping(

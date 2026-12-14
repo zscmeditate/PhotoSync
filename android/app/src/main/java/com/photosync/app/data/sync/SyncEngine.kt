@@ -451,7 +451,12 @@ class SyncEngine(
             for (mapping in mappings) {
                 setPhase("正在扫描本地变更：${mapping.localPathLabel.ifBlank { "本地目录" }}")
                 try {
-                    val oldIndex = repository.files(mapping.id)
+                    // 上一轮扫描消失、等待确认的已同步文件并入差异基线：
+                    // 本轮若出现同内容的新文件名即可配对成改名，而不是「删除旧文件 + 上传新文件」。
+                    val oldIndex = DeferredDeletionBaseline.merge(
+                        repository.files(mapping.id),
+                        repository.deferredDeletions(mapping.id)
+                    )
                     when (val scan = repository.scanMapping(mapping.id)) {
                         is ApiResult.Failure -> {
                             planFailed = true
@@ -623,9 +628,12 @@ class SyncEngine(
         val activePaths = repository.activeRemotePaths(mapping.spaceId).toHashSet()
         // 待确认删除的文件仍存在于云端，但本地已移走，不能再下载回来。
         val pendingDeletePaths = repository.pendingDeletionPaths(mapping.spaceId).toHashSet()
+        // 延迟确认删除的候选同理：它们可能正要改名为新文件名，不能被兜底补齐下载回来。
+        val deferredDeletePaths = repository.deferredDeletionPaths(mapping.spaceId).toHashSet()
         for (file in remote) {
             if (file.relativePath in localPaths || file.relativePath in activePaths) continue
             if (file.relativePath in pendingDeletePaths) continue
+            if (file.relativePath in deferredDeletePaths) continue
             if (file.fileId in localFileIds) continue
             // 补齐下载需要 objectId：按路径取当前生效版本
             val current = when (
@@ -1288,6 +1296,11 @@ class SyncEngine(
         // 本机尚未绑定任何目录时不确认事件：否则远端已有文件会被当作基线吞掉，
         // 绑定目录后也无法补下载（例如从设备加入已有空间后尚未选择本地目录）。
         if (mappings.isEmpty()) return SyncRunResult.RETRY
+        // 云端已对该文件做出新的改动（改名/删除/更新）：本地「消失待确认」的候选已过时，
+        // 继续保留会让下一轮把云端仍然存在的文件误删。
+        if (!payload.fileId.isNullOrBlank()) {
+            repository.clearDeferredDeletionByFileId(spaceId, payload.fileId)
+        }
         return when (event.type) {
             // file_restored 与新建/修改一样需要把对象下载回本地。
             "file_created", "file_updated", "file_restored" ->
@@ -1447,6 +1460,29 @@ class SyncEngine(
                 }
             }
 
+            // 本地已有同内容文件时直接复制改名，省掉一次网络下载
+            val reused = reuseLocalDownloadContent(mapping, plan.localRelativePath, expectedSize, expectedSha256)
+            if (reused != null) {
+                repository.markSynced(
+                    task,
+                    LocalFileIndex(
+                        id = 0,
+                        mappingId = mapping.id,
+                        relativePath = plan.localRelativePath,
+                        fileName = reused.name ?: plan.localRelativePath.substringAfterLast('/'),
+                        size = expectedSize,
+                        modifiedAt = reused.lastModified(),
+                        sha256 = expectedSha256,
+                        docUri = reused.uri.toString(),
+                        status = FileSyncStatus.SYNCED,
+                        lastScannedAt = System.currentTimeMillis(),
+                        remoteFileId = payload.fileId,
+                        remoteVersion = payload.version
+                    )
+                )
+                return SyncRunResult.SUCCESS
+            }
+
             try {
                 val downloaded = fileStore.downloadVerified(
                     mapping = mapping,
@@ -1517,6 +1553,44 @@ class SyncEngine(
         return result
     }
 
+    /**
+     * 下载前的本地内容复用：同一映射目录下已有 SHA-256 与大小一致的文件时，直接复制改名，
+     * 省掉一次网络下载。源文件缺失、目标已存在、复制或校验失败都返回 null，
+     * 调用方回退到正常下载，不改变原有冲突与覆盖语义。
+     */
+    private suspend fun reuseLocalDownloadContent(
+        mapping: LocalFolderMapping,
+        localRelativePath: String,
+        expectedSize: Long,
+        expectedSha256: String
+    ): DocumentFile? {
+        val source = LocalContentReuse.findSource(
+            index = repository.files(mapping.id),
+            targetRelativePath = localRelativePath,
+            sha256 = expectedSha256,
+            size = expectedSize
+        ) ?: return null
+        if (fileStore.findTarget(mapping, localRelativePath) != null) return null
+        return try {
+            val (copied, digest) = fileStore.copyLocalFile(
+                mapping = mapping,
+                sourceRelativePath = source.relativePath,
+                targetRelativePath = localRelativePath
+            )
+            if (digest.size == expectedSize && digest.sha256.equals(expectedSha256, true)) {
+                copied
+            } else {
+                // 复制出的内容与云端摘要不一致：丢弃副本，回退正常下载
+                copied.delete()
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     private suspend fun performDownloadTask(
         spaceId: String,
         deviceId: String,
@@ -1579,6 +1653,28 @@ class SyncEngine(
                 remoteVersion = current.baseVersion
             )
             return failDownload(current, "LOCAL_PATH_CONFLICT", "本地已有不同内容，未覆盖远端或本地文件", conflict)
+        }
+        // 本地已有同内容文件时直接复制改名，省掉一次网络下载
+        val reused = reuseLocalDownloadContent(mapping, current.localRelativePath, current.size, expectedSha256)
+        if (reused != null) {
+            repository.markSynced(
+                current,
+                LocalFileIndex(
+                    id = 0,
+                    mappingId = mapping.id,
+                    relativePath = current.localRelativePath,
+                    fileName = reused.name ?: current.localRelativePath.substringAfterLast('/'),
+                    size = current.size,
+                    modifiedAt = reused.lastModified(),
+                    sha256 = expectedSha256,
+                    docUri = reused.uri.toString(),
+                    status = FileSyncStatus.SYNCED,
+                    lastScannedAt = System.currentTimeMillis(),
+                    remoteFileId = fileId,
+                    remoteVersion = current.baseVersion
+                )
+            )
+            return SyncRunResult.SUCCESS
         }
         try {
             val downloaded = fileStore.downloadVerified(

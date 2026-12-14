@@ -14,6 +14,7 @@ import com.photosync.app.data.sync.FileFailureInfo
 import com.photosync.app.data.sync.LocalRebuildProgress
 import com.photosync.app.data.sync.LocalRebuildStage
 import com.photosync.app.data.sync.SyncEngine
+import com.photosync.app.data.sync.SystemTrashSummary
 import com.photosync.app.ui.util.ErrorMessages
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +30,9 @@ import kotlinx.coroutines.launch
 
 /** 文件条目失败处理动作。 */
 enum class FileResolveAction { KEEP_LOCAL, KEEP_CLOUD, DELETE_BOTH }
+
+/** 回收站清理阶段：盘点中 / 删除中。 */
+enum class TrashCleanupStage { SCANNING, DELETING }
 
 class MappingFilesViewModel(
     private val spaceRepository: SpaceRepository,
@@ -78,6 +82,67 @@ class MappingFilesViewModel(
 
     private val _conflictResolvingId = MutableStateFlow<String?>(null)
     val conflictResolvingId: StateFlow<String?> = _conflictResolvingId.asStateFlow()
+
+    /** 待确认的系统回收站清理统计；非空时展示确认弹层。 */
+    private val _trashCleanupSummary = MutableStateFlow<SystemTrashSummary?>(null)
+    val trashCleanupSummary: StateFlow<SystemTrashSummary?> = _trashCleanupSummary.asStateFlow()
+
+    /** 回收站清理阶段；非空表示正在进行，页面显示居中 loading 并禁用入口图标。 */
+    private val _trashCleanupStage = MutableStateFlow<TrashCleanupStage?>(null)
+    val trashCleanupStage: StateFlow<TrashCleanupStage?> = _trashCleanupStage.asStateFlow()
+
+    /** 点击回收站图标：先盘点 `.trashed-` 文件与恢复区数量，都没有则直接提示，否则弹确认。 */
+    fun requestTrashCleanup() {
+        if (_trashCleanupStage.value != null || _trashCleanupSummary.value != null) return
+        viewModelScope.launch {
+            _trashCleanupStage.value = TrashCleanupStage.SCANNING
+            when (val result = spaceRepository.summarizeSystemTrashed(mappingId)) {
+                is ApiResult.Success -> {
+                    val summary = result.data
+                    if (summary.fileCount == 0 && !summary.appTrashPresent) {
+                        _messages.emit("本目录没有需要清理的回收站文件")
+                    } else {
+                        _trashCleanupSummary.value = summary
+                    }
+                }
+                is ApiResult.Failure -> _messages.emit(ErrorMessages.of(result))
+            }
+            _trashCleanupStage.value = null
+        }
+    }
+
+    /** 确认后彻底删除本目录下所有 `.trashed-` 前缀文件，并连同 .photosync-trash 目录一起删除。 */
+    fun confirmTrashCleanup() {
+        if (_trashCleanupSummary.value == null) return
+        _trashCleanupSummary.value = null
+        viewModelScope.launch {
+            _trashCleanupStage.value = TrashCleanupStage.DELETING
+            when (val result = spaceRepository.cleanSystemTrashed(mappingId)) {
+                is ApiResult.Success -> {
+                    val cleaned = result.data
+                    val freedBytes = cleaned.freedBytes + cleaned.appTrashFreedBytes
+                    _messages.emit(
+                        buildString {
+                            append("已清理 ${cleaned.deletedCount} 个回收站文件")
+                            if (cleaned.appTrashDeletedCount > 0) {
+                                append("，并删除恢复区 ${cleaned.appTrashDeletedCount} 个文件")
+                            } else if (cleaned.appTrashRemoved) {
+                                append("，恢复区目录已删除")
+                            }
+                            if (freedBytes > 0) append("，释放 ${formatFileSize(freedBytes)}")
+                            if (cleaned.failures.isNotEmpty()) append("，${cleaned.failures.size} 个删除失败")
+                        }
+                    )
+                }
+                is ApiResult.Failure -> _messages.emit(ErrorMessages.of(result))
+            }
+            _trashCleanupStage.value = null
+        }
+    }
+
+    fun dismissTrashCleanup() {
+        _trashCleanupSummary.value = null
+    }
 
     init {
         refreshConflicts()

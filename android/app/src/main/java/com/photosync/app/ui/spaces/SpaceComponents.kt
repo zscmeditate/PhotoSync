@@ -172,7 +172,12 @@ fun SpaceCard(
                             text = space.name,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            // 未启用同步的空间名置灰，一眼区分「不参与同步」的空间
+                            color = if (space.syncEnabled) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                OnSurfaceMuted
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)

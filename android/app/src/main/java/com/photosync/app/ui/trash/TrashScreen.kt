@@ -21,7 +21,6 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -51,6 +50,7 @@ import com.photosync.app.ui.components.AppSnackbarHost
 import com.photosync.app.ui.components.ConfirmBottomSheet
 import com.photosync.app.ui.components.EmptyStateView
 import com.photosync.app.ui.components.ErrorBanner
+import com.photosync.app.ui.components.LoadingOverlay
 import com.photosync.app.ui.spaces.SpacePageHeader
 import com.photosync.app.ui.spaces.formatFileSize
 import com.photosync.app.ui.theme.ErrorRed
@@ -82,9 +82,8 @@ fun TrashScreen(spaceId: String, onBack: () -> Unit) {
                 title = "回收站",
                 onBack = onBack,
                 actions = {
-                    if (state.loading || state.clearing) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                    } else {
+                    // 加载/清空期间由页面级遮罩展示，头部不再放转圈
+                    if (!state.loading && !state.clearing) {
                         Box {
                             IconButton(onClick = { showMenu = true }) {
                                 Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
@@ -150,6 +149,10 @@ fun TrashScreen(spaceId: String, onBack: () -> Unit) {
             }
         }
         AppSnackbarHost(hostState = snackbarHostState)
+        LoadingOverlay(
+            visible = state.loading || state.clearing,
+            message = if (state.clearing) "正在清空回收站…" else "正在加载回收站…"
+        )
     }
 
     purgeTarget?.let { item ->

@@ -4,6 +4,7 @@ import com.photosync.app.data.local.FileSyncStatus
 import com.photosync.app.data.local.LocalFileIndex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -184,5 +185,101 @@ class LocalChangeDetectorTest {
         val old = listOf(index("a.jpg", remoteFileId = "f1", remoteVersion = 1))
         val changed = listOf(index("a.jpg", sha256 = "b".repeat(64)))
         assertTrue(LocalRebuildPreflight.validate(old, changed) != null)
+    }
+
+    private fun candidate(
+        relativePath: String,
+        size: Long = 10,
+        sha256: String? = "a".repeat(64),
+        fileId: String = "f1",
+        remoteVersion: Int? = 1,
+        detectedAt: Long = 1_000L
+    ) = DeferredDeletion(
+        mappingId = "m",
+        relativePath = relativePath,
+        fileName = relativePath.substringAfterLast('/'),
+        size = size,
+        modifiedAt = 0L,
+        sha256 = sha256,
+        docUri = "content://doc/$relativePath",
+        fileId = fileId,
+        remoteVersion = remoteVersion,
+        detectedAt = detectedAt
+    )
+
+    @Test
+    fun deferredDeletion_renameAppearsOnlyOnNextRound() {
+        val oldIndex = listOf(index("old.jpg", remoteFileId = "f1", remoteVersion = 2))
+        // 第一轮：旧名消失、新名尚未被目录列出，只能看到删除（由仓库层暂存为候选）
+        assertEquals(1, LocalChangeDetector.detect(oldIndex, emptyList()).count { it is LocalChange.Delete })
+
+        // 第二轮：候选并入基线后，同内容的新文件名配对为改名，而不是删除 + 新增上传
+        val baseline = DeferredDeletionBaseline.merge(emptyList(), listOf(candidate("old.jpg", remoteVersion = 2)))
+        val changes = LocalChangeDetector.detect(baseline, listOf(index("new.jpg")))
+        val rename = changes.single() as LocalChange.Rename
+        assertEquals("old.jpg", rename.oldRelativePath)
+        assertEquals("new.jpg", rename.newRelativePath)
+        assertEquals("f1", rename.fileId)
+        assertEquals(2, rename.baseVersion)
+    }
+
+    @Test
+    fun deferredDeletion_stillMissingOnSecondRound_becomesConfirmedDelete() {
+        val baseline = DeferredDeletionBaseline.merge(
+            emptyList(),
+            listOf(candidate("old.jpg", remoteVersion = 3))
+        )
+        val changes = LocalChangeDetector.detect(baseline, emptyList())
+        val delete = changes.single() as LocalChange.Delete
+        assertEquals("old.jpg", delete.relativePath)
+        assertEquals("f1", delete.fileId)
+        assertEquals(3, delete.baseVersion)
+    }
+
+    @Test
+    fun deferredDeletionBaseline_ignoresCandidateWhosePathIsBack() {
+        val indexed = listOf(index("old.jpg", status = FileSyncStatus.PENDING_UPLOAD, remoteFileId = null))
+        val merged = DeferredDeletionBaseline.merge(indexed, listOf(candidate("old.jpg")))
+        // 文件已重新出现在索引里：候选不参与合并，以真实索引为准
+        assertEquals(1, merged.size)
+        assertEquals(FileSyncStatus.PENDING_UPLOAD, merged.single().status)
+        assertTrue(merged.single().remoteFileId == null)
+    }
+
+    @Test
+    fun deferredDeletionBaseline_addsRemoteBindingForVanishedFile() {
+        val merged = DeferredDeletionBaseline.merge(emptyList(), listOf(candidate("old.jpg", remoteVersion = 4)))
+        val restored = merged.single()
+        assertEquals(FileSyncStatus.SYNCED, restored.status)
+        assertEquals("f1", restored.remoteFileId)
+        assertEquals(4, restored.remoteVersion)
+    }
+
+    @Test
+    fun contentReuse_prefersSameFolderWithIdenticalContent() {
+        val index = listOf(
+            index("other/a.jpg"),
+            index("dir/a.jpg", sha256 = "b".repeat(64)),
+            index("dir/b.jpg")
+        )
+        val source = LocalContentReuse.findSource(index, "dir/c.jpg", "a".repeat(64), 10)
+        assertEquals("dir/b.jpg", source?.relativePath)
+    }
+
+    @Test
+    fun contentReuse_requiresSameSizeAndSha() {
+        val index = listOf(index("a.jpg"))
+        assertNull(LocalContentReuse.findSource(index, "b.jpg", "b".repeat(64), 10))
+        assertNull(LocalContentReuse.findSource(index, "b.jpg", "a".repeat(64), 11))
+        assertNull(LocalContentReuse.findSource(index, "b.jpg", null, 10))
+    }
+
+    @Test
+    fun contentReuse_skipsTargetItselfAndPendingDownloadRows() {
+        // 目标自身不能作为复用源
+        assertNull(LocalContentReuse.findSource(listOf(index("b.jpg")), "b.jpg", "a".repeat(64), 10))
+        // 待下载行的摘要来自云端、本地没有对应文件，不能作为复用源
+        val pendingOnly = listOf(index("c.jpg", status = FileSyncStatus.PENDING_DOWNLOAD))
+        assertNull(LocalContentReuse.findSource(pendingOnly, "d.jpg", "a".repeat(64), 10))
     }
 }

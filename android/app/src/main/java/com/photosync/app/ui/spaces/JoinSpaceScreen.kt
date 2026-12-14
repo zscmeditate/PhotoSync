@@ -2,7 +2,6 @@ package com.photosync.app.ui.spaces
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +39,7 @@ import com.photosync.app.data.local.LocalSpace
 import com.photosync.app.ui.components.EmptyStateView
 import com.photosync.app.ui.components.ErrorBanner
 import com.photosync.app.ui.components.IconBadge
+import com.photosync.app.ui.components.LoadingOverlay
 import com.photosync.app.ui.theme.OnSurfaceMuted
 
 /** 加入空间：从同账号下已存在的空间中选择一个，再进入本地目录绑定。 */
@@ -70,9 +69,8 @@ fun JoinSpaceScreen(
 
         when {
             refreshing && spaces.isEmpty() -> {
-                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
+                // 首次加载：内容由页面级遮罩展示，这里只占位保持布局
+                Spacer(Modifier.weight(1f))
             }
             spaces.isEmpty() -> {
                 Column(modifier = Modifier.padding(horizontal = 20.dp)) {
@@ -110,6 +108,10 @@ fun JoinSpaceScreen(
                 }
             }
         }
+        LoadingOverlay(
+            visible = refreshing && spaces.isEmpty(),
+            message = "正在加载可加入的空间…"
+        )
     }
 }
 

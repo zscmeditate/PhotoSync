@@ -2,6 +2,7 @@ package com.photosync.app.data.repository
 
 import androidx.room.withTransaction
 import com.photosync.app.data.local.FileSyncStatus
+import com.photosync.app.data.local.LocalDeletionCandidate
 import com.photosync.app.data.local.LocalFileIndex
 import com.photosync.app.data.local.LocalFolderMapping
 import com.photosync.app.data.local.LocalPendingDeletion
@@ -18,6 +19,7 @@ import com.photosync.app.data.remote.ApiClient
 import com.photosync.app.data.remote.ApiResult
 import com.photosync.app.data.remote.RemoteFileDto
 import com.photosync.app.data.sync.BulkDeletionPolicy
+import com.photosync.app.data.sync.DeferredDeletion
 import com.photosync.app.data.sync.FolderScanProgress
 import com.photosync.app.data.sync.LocalChange
 import com.photosync.app.data.sync.LocalChangeDetector
@@ -39,6 +41,7 @@ class SyncRepository(
     private val taskDao = database.localSyncTaskDao()
     private val cursorDao = database.localSyncCursorDao()
     private val pendingDeletionDao = database.localPendingDeletionDao()
+    private val deletionCandidateDao = database.localDeletionCandidateDao()
 
     fun observeStats(spaceId: String): Flow<SyncTaskStats> = taskDao.observeStats(spaceId)
 
@@ -306,12 +309,47 @@ class SyncRepository(
                 }
             }
             val now = System.currentTimeMillis()
+            // 文件名在本地消失不代表用户删除了文件：改名时部分 ROM 的目录列表会先丢掉旧名、
+            // 稍后才列出新名。首次消失只记录候选并暂停删除，下一轮若出现同内容的新文件名，
+            // 差异检测就能配对成改名；连续两轮都消失才算确认删除。
+            val newPathSet = newIndex.mapTo(mutableSetOf()) { it.relativePath }
+            val candidatePaths = deletionCandidateDao.pathsByMapping(mapping.id).toHashSet()
+            // 文件重新出现在扫描结果里（用户把文件移回/撤销删除）：撤销候选。
+            val restoredCandidatePaths = candidatePaths.filter { it in newPathSet }
+            if (restoredCandidatePaths.isNotEmpty()) {
+                deletionCandidateDao.deleteByPaths(mapping.id, restoredCandidatePaths)
+            }
+            val confirmedPaths = candidatePaths - restoredCandidatePaths.toSet()
+            val deletions = changes.filterIsInstance<LocalChange.Delete>()
+            // 上一轮已暂存、本轮仍然消失 → 确认为删除；首次消失 → 继续暂存。
+            val confirmedDeletions = deletions.filter { it.relativePath in confirmedPaths }
+            val firstSightDeletions = deletions.filter { it.relativePath !in confirmedPaths }
+            if (firstSightDeletions.isNotEmpty()) {
+                val baselineByPath = oldIndex.associateBy { it.relativePath }
+                deletionCandidateDao.upsertAll(
+                    firstSightDeletions.map { change ->
+                        val baseline = baselineByPath[change.relativePath]
+                        LocalDeletionCandidate(
+                            mappingId = mapping.id,
+                            spaceId = spaceId,
+                            relativePath = change.relativePath,
+                            fileName = baseline?.fileName
+                                ?: change.relativePath.substringAfterLast('/'),
+                            size = change.size,
+                            modifiedAt = baseline?.modifiedAt ?: now,
+                            sha256 = baseline?.sha256,
+                            docUri = baseline?.docUri.orEmpty(),
+                            fileId = change.fileId,
+                            remoteVersion = baseline?.remoteVersion ?: change.baseVersion,
+                            detectedAt = now
+                        )
+                    }
+                )
+            }
             // 批量删除保护：删除数超过阈值时不静默丢弃，而是记录为「待确认删除」，
             // 由用户在空间详情二次确认后再删除云端；期间也不会被兜底补齐重新下载。
-            val deletions = changes.filterIsInstance<LocalChange.Delete>()
-            val pendingBulkDelete = BulkDeletionPolicy.requiresConfirmation(deletions.size)
+            val pendingBulkDelete = BulkDeletionPolicy.requiresConfirmation(confirmedDeletions.size)
             // 文件在本地重新出现（用户把移走的文件放回来了）时，撤销对应的待确认删除。
-            val newPathSet = newIndex.mapTo(mutableSetOf()) { it.relativePath }
             val restoredPendingPaths = pendingDeletionDao.pathsByMapping(mapping.id)
                 .filter { it in newPathSet }
             if (restoredPendingPaths.isNotEmpty()) {
@@ -319,7 +357,7 @@ class SyncRepository(
             }
             if (pendingBulkDelete) {
                 pendingDeletionDao.upsertAll(
-                    deletions.map { change ->
+                    confirmedDeletions.map { change ->
                         LocalPendingDeletion(
                             mappingId = mapping.id,
                             spaceId = spaceId,
@@ -351,6 +389,8 @@ class SyncRepository(
                         )
                     }
                     is LocalChange.Delete -> {
+                        // 首次消失只暂存候选：本轮不提交删除，等下一轮确认或配对成改名。
+                        if (change.relativePath !in confirmedPaths) continue
                         // 批量删除已转入待确认，本轮不提交删除任务。
                         if (pendingBulkDelete) continue
                         // 从未与云端建立关联的本地文件（如历史回放复活后又被删除）无需提交删除，
@@ -366,6 +406,11 @@ class SyncRepository(
                     }
                     is LocalChange.Rename -> {
                         coveredPaths.add(change.newRelativePath)
+                        // 旧路径若在延迟删除候选中，说明这正是上一轮暂存的改名，撤销候选。
+                        deletionCandidateDao.deleteByPaths(
+                            mapping.id,
+                            listOf(change.oldRelativePath, change.newRelativePath)
+                        )
                         enqueueMutationTask(
                             spaceId, mapping, SyncTaskType.RENAME,
                             localPath = change.newRelativePath,
@@ -388,6 +433,13 @@ class SyncRepository(
                     baseVersion = null, fileId = file.remoteFileId, now
                 )
             }
+            // 已确认删除的候选（提交任务或转入批量确认）不再需要暂存。
+            if (confirmedDeletions.isNotEmpty()) {
+                deletionCandidateDao.deleteByPaths(
+                    mapping.id,
+                    confirmedDeletions.map { it.relativePath }
+                )
+            }
             cancelTasksForVanishedFiles(spaceId, mapping, oldIndex, newIndex, changes, coveredPaths)
         }
     }
@@ -399,6 +451,34 @@ class SyncRepository(
     /** 待确认删除的路径：兜底补齐远端文件时必须跳过，避免刚移走的文件又被下载回来。 */
     suspend fun pendingDeletionPaths(spaceId: String): List<String> =
         pendingDeletionDao.pathsBySpace(spaceId)
+
+    /** 上一轮扫描消失、等待本轮确认的已同步文件：并入差异基线后才能把改名配对出来。 */
+    suspend fun deferredDeletions(mappingId: String): List<DeferredDeletion> =
+        deletionCandidateDao.getByMapping(mappingId).map { candidate ->
+            DeferredDeletion(
+                mappingId = candidate.mappingId,
+                relativePath = candidate.relativePath,
+                fileName = candidate.fileName,
+                size = candidate.size,
+                modifiedAt = candidate.modifiedAt,
+                sha256 = candidate.sha256,
+                docUri = candidate.docUri,
+                fileId = candidate.fileId,
+                remoteVersion = candidate.remoteVersion,
+                detectedAt = candidate.detectedAt
+            )
+        }
+
+    /** 延迟确认删除的路径：兜底补齐同样要跳过，否则旧文件名会被重新下载回本地。 */
+    suspend fun deferredDeletionPaths(spaceId: String): List<String> =
+        deletionCandidateDao.pathsBySpace(spaceId)
+
+    /**
+     * 云端事件涉及该文件时丢弃它的延迟删除候选：
+     * 文件已被其他设备改名/删除后，本地候选若继续保留，下一轮会把依然存在的云端文件误删。
+     */
+    suspend fun clearDeferredDeletionByFileId(spaceId: String, fileId: String) =
+        deletionCandidateDao.deleteByFileId(spaceId, fileId)
 
     /** 用户确认批量删除：把待确认记录转成带确认标记的 DELETE 任务，并清空记录。 */
     suspend fun confirmPendingDeletions(spaceId: String) {

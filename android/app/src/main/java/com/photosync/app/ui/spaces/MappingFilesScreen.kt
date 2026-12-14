@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -47,6 +48,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.photosync.app.ui.components.loadingBlur
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +64,7 @@ import com.photosync.app.data.sync.LocalRebuildStage
 import com.photosync.app.ui.components.AppSnackbarHost
 import com.photosync.app.ui.components.ConfirmBottomSheet
 import com.photosync.app.ui.components.EmptyStateView
+import com.photosync.app.ui.components.LoadingOverlay
 import com.photosync.app.ui.tasks.TaskPresentation
 import com.photosync.app.ui.theme.ErrorRed
 import com.photosync.app.ui.theme.OnSurfaceMuted
@@ -96,6 +99,9 @@ fun MappingFilesScreen(
     val rebuildProgress by viewModel.rebuildProgress.collectAsStateWithLifecycle()
     val rebuildRunning by viewModel.rebuildRunning.collectAsStateWithLifecycle()
     val rebuildActive = rebuildProgress != null || rebuildRunning
+    val trashCleanupSummary by viewModel.trashCleanupSummary.collectAsStateWithLifecycle()
+    val trashCleanupStage by viewModel.trashCleanupStage.collectAsStateWithLifecycle()
+    val trashCleanupRunning = trashCleanupStage != null
     val snackbarHostState = remember { SnackbarHostState() }
     // 列表排序：字段 + 正序/倒序
     var sortKey by rememberSaveable { mutableStateOf(FileSortKey.NAME) }
@@ -114,9 +120,27 @@ fun MappingFilesScreen(
         viewModel.refreshConflicts()
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .loadingBlur(trashCleanupRunning)
+    ) {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            SpacePageHeader(title = mapping?.localPathLabel ?: "映射文件", onBack = onBack)
+            SpacePageHeader(
+                title = mapping?.localPathLabel ?: "映射文件",
+                onBack = onBack
+            ) {
+                IconButton(
+                    onClick = viewModel::requestTrashCleanup,
+                    enabled = mapping != null && !trashCleanupRunning
+                ) {
+                    Icon(
+                        Icons.Filled.DeleteSweep,
+                        contentDescription = "清理本目录回收站文件",
+                        tint = PrimaryBlue
+                    )
+                }
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
@@ -268,6 +292,15 @@ fun MappingFilesScreen(
             }
         }
         AppSnackbarHost(hostState = snackbarHostState)
+        // 清理回收站期间的居中 loading：深色卡片 + 系统调暗 + 背景虚化
+        LoadingOverlay(
+            visible = trashCleanupRunning,
+            message = when (trashCleanupStage) {
+                TrashCleanupStage.SCANNING -> "正在扫描回收站文件…"
+                TrashCleanupStage.DELETING -> "正在删除回收站文件…"
+                null -> ""
+            }
+        )
     }
 
     failureDetail?.let { detail ->
@@ -288,6 +321,28 @@ fun MappingFilesScreen(
             confirmText = "开始重新入库",
             onConfirm = viewModel::rebuildAllFiles,
             onDismiss = { showRebuildConfirm = false }
+        )
+    }
+
+    trashCleanupSummary?.let { summary ->
+        ConfirmBottomSheet(
+            title = "清理回收站文件",
+            message = buildString {
+                append("本目录下有 ${summary.fileCount} 个「.trashed-」前缀的文件")
+                if (summary.totalBytes > 0) append("，共占用 ${formatFileSize(summary.totalBytes)}")
+                append("。")
+                if (summary.appTrashPresent) {
+                    append("应用恢复区 .photosync-trash 目录也会一并删除")
+                    if (summary.appTrashFileCount > 0) {
+                        append("，其中包含 ${summary.appTrashFileCount} 个文件（${formatFileSize(summary.appTrashTotalBytes)}）")
+                    }
+                    append("。")
+                }
+                append("彻底删除后无法恢复；云端已同步的文件不受影响，也不会因此产生删除同步。")
+            },
+            confirmText = "彻底删除",
+            onConfirm = viewModel::confirmTrashCleanup,
+            onDismiss = viewModel::dismissTrashCleanup
         )
     }
 

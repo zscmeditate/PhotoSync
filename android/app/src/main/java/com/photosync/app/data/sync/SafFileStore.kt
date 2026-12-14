@@ -130,8 +130,33 @@ class SafFileStore(private val context: Context) {
     }
 
     /**
-     * 把文件移入应用管理的本地恢复区（而不是物理删除），供 Phase 5 的删除保护使用。
-     * SAF 不支持跨目录 move，统一复制到 `.photosync-trash/<时间戳>/` 后删除源文件。
+     * 把映射内已存在的文件复制到目标路径（用本地内容替代一次网络下载）。
+     * 目标必须尚不存在；返回复制后的文档与实际内容摘要，供调用方校验后决定是否采用。
+     */
+    suspend fun copyLocalFile(
+        mapping: LocalFolderMapping,
+        sourceRelativePath: String,
+        targetRelativePath: String
+    ): Pair<DocumentFile, LocalContentDigest> = withContext(Dispatchers.IO) {
+        val src = findTarget(mapping, sourceRelativePath)
+            ?: throw SafFileException("复用的源文件不存在：$sourceRelativePath")
+        if (!src.isFile) throw SafFileException("复用的源不是文件：$sourceRelativePath")
+        val segments = validatedSegments(targetRelativePath)
+        val fileName = segments.last()
+        val root = resolveRoot(mapping)
+        val parent = createParents(root, segments.dropLast(1))
+        if (parent.visibleChild(fileName, targetRelativePath) != null) {
+            throw LocalPathConflictException("目标文件已存在，不能覆盖：$targetRelativePath")
+        }
+        copyStream(src, parent, fileName)
+    }
+
+    /**
+     * 删除本地文件时不物理删除，而是像 Android 系统回收站一样，在原目录把文件改名为
+     * `.trashed-<过期秒>-<原名>`：真正的清理交给系统或用户手动完成。
+     *
+     * 扫描与同步链路会跳过 `.trashed-*` 条目，改名后既不会被重新上传，也不会被再次同步；
+     * 本地目录页的「清理回收站文件」入口可让用户确认后彻底删除。
      */
     suspend fun moveToTrash(
         mapping: LocalFolderMapping,
@@ -140,27 +165,30 @@ class SafFileStore(private val context: Context) {
     ): Boolean = withContext(Dispatchers.IO) {
         val src = findTarget(mapping, localRelativePath) ?: return@withContext false
         if (!src.isFile) return@withContext false
-        val root = resolveRoot(mapping)
-        val trashRoot = try {
-            root.findFile(LOCAL_TRASH_DIR_NAME) ?: root.createDirectory(LOCAL_TRASH_DIR_NAME)
+        val fileName = src.name ?: localRelativePath.substringAfterLast('/')
+        val expirySeconds = now / 1000 + TRASH_RETENTION_SECONDS
+        val trashedName = trashedNameFor(src, expirySeconds, fileName)
+        val renamed = try {
+            src.renameTo(trashedName)
         } catch (e: SecurityException) {
-            throw FolderAccessException("创建本地恢复区时授权失效")
+            throw FolderAccessException("移入系统回收站时授权失效：$localRelativePath")
         } catch (e: Exception) {
-            throw SafFileException("无法创建本地恢复区", e)
-        } ?: throw SafFileException("无法创建本地恢复区")
-        val batch = try {
-            trashRoot.findFile(now.toString()) ?: trashRoot.createDirectory(now.toString())
-        } catch (e: SecurityException) {
-            throw FolderAccessException("创建恢复区批次目录时授权失效")
-        } catch (e: Exception) {
-            throw SafFileException("无法创建恢复区批次目录", e)
-        } ?: throw SafFileException("无法创建恢复区批次目录")
-        val flatName = localRelativePath.replace('/', '_')
-        copyStream(src, batch, flatName)
-        if (!src.delete()) {
-            throw SafFileException("移入恢复区后无法删除源文件：$localRelativePath")
+            throw SafFileException("无法把本地文件移入系统回收站：$localRelativePath", e)
         }
+        if (!renamed) throw SafFileException("无法把本地文件移入系统回收站：$localRelativePath")
         true
+    }
+
+    /** 生成不与同级已有条目冲突的 `.trashed-<过期秒>-<原名>`，重复删除时追加序号。 */
+    private fun trashedNameFor(src: DocumentFile, expirySeconds: Long, fileName: String): String {
+        val parent = runCatching { src.parentFile }.getOrNull()
+        var candidate = "$TRASH_NAME_PREFIX$expirySeconds-$fileName"
+        var suffix = 2
+        while (parent?.findFile(candidate) != null) {
+            candidate = "$TRASH_NAME_PREFIX$expirySeconds-$suffix-$fileName"
+            suffix += 1
+        }
+        return candidate
     }
 
     /**
@@ -726,6 +754,12 @@ class SafFileStore(private val context: Context) {
 
         /** 等待系统媒体库扫描回调的上限；超时按未入库处理 */
         const val SCAN_TIMEOUT_MS = 15_000L
+
+        /** 与 Android 系统回收站一致的文件名前缀：`.trashed-<过期秒>-<原名>` */
+        const val TRASH_NAME_PREFIX = ".trashed-"
+
+        /** 回收站保留期 30 天，仅用于生成前缀中的过期时间（实际清理交给系统或用户） */
+        const val TRASH_RETENTION_SECONDS = 30L * 24L * 60L * 60L
     }
 }
 

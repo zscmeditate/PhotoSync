@@ -261,6 +261,59 @@ interface LocalPendingDeletionDao {
     suspend fun deleteByPaths(mappingId: String, paths: List<String>)
 }
 
+/**
+ * 本轮扫描中消失、等待下一轮确认的已同步文件。
+ * 部分 ROM（如 MIUI）改文件名后会先丢掉旧名、稍后才列出新名，
+ * 若第一轮就把消失判定为删除，云端文件会被直接删掉，用户只看到一条删除日志。
+ * 这里先暂存一轮：下一轮若出现同内容的新文件名，就能按「改名」处理而不是删除。
+ */
+@Entity(
+    tableName = "local_deletion_candidates",
+    primaryKeys = ["mappingId", "relativePath"],
+    indices = [Index("spaceId")]
+)
+data class LocalDeletionCandidate(
+    val mappingId: String,
+    val spaceId: String,
+    val relativePath: String,
+    val fileName: String,
+    val size: Long,
+    val modifiedAt: Long,
+    val sha256: String?,
+    val docUri: String,
+    val fileId: String,
+    val remoteVersion: Int?,
+    val detectedAt: Long
+)
+
+@Dao
+interface LocalDeletionCandidateDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<LocalDeletionCandidate>)
+
+    @Query("SELECT * FROM local_deletion_candidates WHERE mappingId = :mappingId ORDER BY relativePath ASC")
+    suspend fun getByMapping(mappingId: String): List<LocalDeletionCandidate>
+
+    @Query("SELECT relativePath FROM local_deletion_candidates WHERE mappingId = :mappingId")
+    suspend fun pathsByMapping(mappingId: String): List<String>
+
+    @Query("SELECT relativePath FROM local_deletion_candidates WHERE spaceId = :spaceId")
+    suspend fun pathsBySpace(spaceId: String): List<String>
+
+    @Query("DELETE FROM local_deletion_candidates WHERE mappingId = :mappingId AND relativePath IN (:paths)")
+    suspend fun deleteByPaths(mappingId: String, paths: List<String>)
+
+    @Query("DELETE FROM local_deletion_candidates WHERE mappingId = :mappingId")
+    suspend fun deleteByMapping(mappingId: String)
+
+    /** 远端事件说明该文件仍有云端版本（或已被删除）：对应的本地候选已过时。 */
+    @Query("DELETE FROM local_deletion_candidates WHERE spaceId = :spaceId AND fileId = :fileId")
+    suspend fun deleteByFileId(spaceId: String, fileId: String)
+
+    @Query("DELETE FROM local_deletion_candidates WHERE spaceId = :spaceId")
+    suspend fun deleteBySpace(spaceId: String)
+}
+
 object FileSyncStatus {
     const val PENDING_UPLOAD = "PENDING_UPLOAD"
     const val PENDING_DOWNLOAD = "PENDING_DOWNLOAD"
@@ -341,10 +394,11 @@ interface LocalFileIndexDao {
         LocalFileIndex::class,
         LocalSyncTask::class,
         LocalSyncCursor::class,
-        LocalPendingDeletion::class
+        LocalPendingDeletion::class,
+        LocalDeletionCandidate::class
     ],
     // 基线版本：历史迁移已合并，后续结构变化从 1 开始新增迁移
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class SyncDatabase : RoomDatabase() {
@@ -355,6 +409,7 @@ abstract class SyncDatabase : RoomDatabase() {
     abstract fun localSyncTaskDao(): LocalSyncTaskDao
     abstract fun localSyncCursorDao(): LocalSyncCursorDao
     abstract fun localPendingDeletionDao(): LocalPendingDeletionDao
+    abstract fun localDeletionCandidateDao(): LocalDeletionCandidateDao
 }
 
 /** v1 -> v2：空间支持本机自定义头像，只新增可空的本地文件路径列。 */
@@ -410,5 +465,33 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
 val MIGRATION_5_6 = object : Migration(5, 6) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE local_spaces ADD COLUMN syncEnabled INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+/** v6 -> v7：本地文件消失先暂存一轮，避免改名被误判为删除后直接删掉云端文件。 */
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `local_deletion_candidates` (
+                `mappingId` TEXT NOT NULL,
+                `spaceId` TEXT NOT NULL,
+                `relativePath` TEXT NOT NULL,
+                `fileName` TEXT NOT NULL,
+                `size` INTEGER NOT NULL,
+                `modifiedAt` INTEGER NOT NULL,
+                `sha256` TEXT,
+                `docUri` TEXT NOT NULL,
+                `fileId` TEXT NOT NULL,
+                `remoteVersion` INTEGER,
+                `detectedAt` INTEGER NOT NULL,
+                PRIMARY KEY(`mappingId`, `relativePath`)
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_local_deletion_candidates_spaceId` " +
+                "ON `local_deletion_candidates` (`spaceId`)"
+        )
     }
 }

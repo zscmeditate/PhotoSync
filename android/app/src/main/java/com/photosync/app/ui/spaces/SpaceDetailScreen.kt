@@ -68,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -298,20 +299,18 @@ fun SpaceDetailScreen(
                                         enabled = syncEnabled && !busy && syncStats.runningTasks == 0,
                                         leadingIcon = Icons.Filled.Sync
                                     )
-                                    Text(
-                                        text = if (syncEnabled) {
-                                            "最近扫描：${formatIsoTime(latestScan)}"
-                                        } else {
-                                            // 默认关闭：升级后必须由用户显式开启，避免后台同步误动其他空间
-                                            "在下方「本地目录」右上角打开开关后，该空间才会参与同步"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = OnSurfaceMuted,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 6.dp)
-                                    )
+                                    // 未启用同步时不展示任何提示，按钮文案已说明状态
+                                    if (syncEnabled) {
+                                        Text(
+                                            text = "最近扫描：${formatIsoTime(latestScan)}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = OnSurfaceMuted,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 6.dp)
+                                        )
+                                    }
                                     if (pendingDeletionCount > 0) {
                                         Spacer(Modifier.height(10.dp))
                                         PendingBulkDeleteCard(
@@ -370,7 +369,8 @@ fun SpaceDetailScreen(
                                 label = "回收站",
                                 icon = Icons.Filled.Delete,
                                 tint = PrimaryBlue,
-                                modifier = Modifier.weight(0.9f),
+                                // 与云端目录等宽，二者都要同时显示数量与占用大小
+                                modifier = Modifier.weight(1.2f),
                                 onClick = { onOpenTrash(spaceId) }
                             )
                             StatTile(
@@ -379,7 +379,7 @@ fun SpaceDetailScreen(
                                 label = "云端目录",
                                 icon = Icons.Filled.Cloud,
                                 tint = PrimaryBlue,
-                                // 文件数可能达到三四位并附带占用大小，比其他两张卡稍宽，避免数字被省略
+                                // 文件数可能达到三四位并附带占用大小，与回收站同宽
                                 modifier = Modifier.weight(1.2f),
                                 onClick = {
                                     showStorage = true
@@ -388,10 +388,11 @@ fun SpaceDetailScreen(
                             )
                             StatTile(
                                 title = "$logCount",
-                                label = "同步日志",
+                                label = "日志",
                                 icon = Icons.Filled.History,
                                 tint = PrimaryBlue,
-                                modifier = Modifier.weight(0.9f),
+                                // 只显示条数，无占用大小，标签取两字，宽度让给另外两张卡
+                                modifier = Modifier.weight(0.8f),
                                 onClick = { onOpenActivityLog(spaceId) }
                             )
                         }
@@ -846,7 +847,17 @@ private fun FolderMappingCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 // 空间级同步开关：关闭时该空间不参与自动/全局同步，只有显式手动操作才会动到它。
-                Switch(checked = syncEnabled, onCheckedChange = onToggleSync)
+                // 卡片头部空间有限，这里按 0.8 缩放并把布局尺寸收成缩放后的大小。
+                Box(
+                    modifier = Modifier.size(width = 42.dp, height = 26.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Switch(
+                        checked = syncEnabled,
+                        onCheckedChange = onToggleSync,
+                        modifier = Modifier.scale(0.8f)
+                    )
+                }
             }
             Text(
                 text = "空间根目录 · $fileCount 个文件 · ${formatFileSize(totalSize)} · ${if (mapping.onlyMedia) "仅照片和视频" else "全部文件"}",

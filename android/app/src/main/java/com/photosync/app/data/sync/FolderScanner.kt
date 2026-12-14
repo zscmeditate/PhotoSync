@@ -21,6 +21,26 @@ data class FolderScanProgress(
     val currentFileName: String
 )
 
+/** 回收站盘点结果：`.trashed-*` 文件，以及旧版应用恢复区 [APP_TRASH_DIR_NAME] 的内容。 */
+data class SystemTrashSummary(
+    val fileCount: Int,
+    val totalBytes: Long,
+    val appTrashFileCount: Int = 0,
+    val appTrashTotalBytes: Long = 0L,
+    val appTrashPresent: Boolean = false
+)
+
+/** 回收站清理结果：删除数量、释放空间、已删除相对路径、失败项与应用恢复区删除情况。 */
+data class SystemTrashCleanupResult(
+    val deletedCount: Int,
+    val freedBytes: Long,
+    val deletedPaths: List<String>,
+    val failures: List<String>,
+    val appTrashDeletedCount: Int = 0,
+    val appTrashFreedBytes: Long = 0L,
+    val appTrashRemoved: Boolean = false
+)
+
 /** 递归读取 SAF DocumentFile，并以流式 SHA-256 建立本地索引。 */
 class FolderScanner(private val context: Context) {
 
@@ -39,19 +59,7 @@ class FolderScanner(private val context: Context) {
         mapping: LocalFolderMapping,
         onProgress: (FolderScanProgress) -> Unit = {}
     ): List<LocalFileIndex> = withContext(Dispatchers.IO) {
-        if (mapping.treeUri.isBlank()) {
-            throw FolderAccessException("本地目录授权不存在，请重新选择目录")
-        }
-        val root = try {
-            DocumentFile.fromTreeUri(context, Uri.parse(mapping.treeUri))
-        } catch (e: SecurityException) {
-            throw FolderAccessException("本地目录授权已失效，请重新授权")
-        } catch (e: Exception) {
-            throw FolderScanException(e.message ?: "无法打开本地目录")
-        }
-        if (root == null || !root.exists() || !root.isDirectory || !root.canRead()) {
-            throw FolderAccessException("本地目录不存在或不可读，请重新授权")
-        }
+        val root = openMappingRoot(mapping)
 
         val files = mutableListOf<LocalFileIndex>()
         val scannedAt = System.currentTimeMillis()
@@ -93,9 +101,7 @@ class FolderScanner(private val context: Context) {
                     (documentId != null && MediaFileFilter.isSystemTrashPath(documentId))
                 ) continue
                 if (document.isDirectory) {
-                    // 本地恢复区是应用内部目录，不能被当成同步内容上传。
-                    if (name == LOCAL_TRASH_DIR_NAME) continue
-                    // 系统回收站目录（.Trash / .trash）整目录跳过。
+                    // 系统回收站目录（.Trash / .trash）与旧版本遗留的 .photosync-trash 整目录跳过。
                     if (MediaFileFilter.isSystemTrashDir(name)) continue
                     val path = if (parentPath.isEmpty()) name else "$parentPath/$name"
                     visit(document, path)
@@ -129,6 +135,178 @@ class FolderScanner(private val context: Context) {
         files
     }
 
+    /** 盘点映射目录下所有 `.trashed-` 前缀文件与应用恢复区内容，只统计不删除。 */
+    suspend fun summarizeSystemTrashed(mapping: LocalFolderMapping): SystemTrashSummary =
+        withContext(Dispatchers.IO) {
+            val root = openMappingRoot(mapping)
+            var fileCount = 0
+            var totalBytes = 0L
+            walkSystemTrashed(root) { document, _ ->
+                fileCount += 1
+                totalBytes += document.length().coerceAtLeast(0L)
+            }
+            val appTrashSummary = findAppTrash(root)?.let { summarizeDirectory(it) }
+            SystemTrashSummary(
+                fileCount = fileCount,
+                totalBytes = totalBytes,
+                appTrashFileCount = appTrashSummary?.fileCount ?: 0,
+                appTrashTotalBytes = appTrashSummary?.totalBytes ?: 0L,
+                appTrashPresent = appTrashSummary != null
+            )
+        }
+
+    /** 彻底删除所有 `.trashed-` 前缀文件，并连同应用恢复区目录一起删除。 */
+    suspend fun deleteSystemTrashed(mapping: LocalFolderMapping): SystemTrashCleanupResult =
+        withContext(Dispatchers.IO) {
+            val root = openMappingRoot(mapping)
+            var deletedCount = 0
+            var freedBytes = 0L
+            val deletedPaths = mutableListOf<String>()
+            val failures = mutableListOf<String>()
+            walkSystemTrashed(root) { document, relativePath ->
+                val size = document.length().coerceAtLeast(0L)
+                if (deleteDocument(document)) {
+                    deletedCount += 1
+                    freedBytes += size
+                    deletedPaths += relativePath
+                } else {
+                    failures += relativePath
+                }
+            }
+            // 应用恢复区（.photosync-trash）里的副本同样无法恢复，随本次清理一并移除。
+            var appTrashDeletedCount = 0
+            var appTrashFreedBytes = 0L
+            var appTrashRemoved = false
+            findAppTrash(root)?.let { appTrash ->
+                val (count, bytes) = deleteDirectoryRecursively(appTrash)
+                appTrashDeletedCount = count
+                appTrashFreedBytes = bytes
+                appTrashRemoved = runCatching { appTrash.delete() }.getOrDefault(false) ||
+                    runCatching { !appTrash.exists() }.getOrDefault(false)
+            }
+            SystemTrashCleanupResult(
+                deletedCount = deletedCount,
+                freedBytes = freedBytes,
+                deletedPaths = deletedPaths,
+                failures = failures,
+                appTrashDeletedCount = appTrashDeletedCount,
+                appTrashFreedBytes = appTrashFreedBytes,
+                appTrashRemoved = appTrashRemoved
+            )
+        }
+
+    /** 映射根目录下的旧版应用恢复区，不存在时为 null。 */
+    private fun findAppTrash(root: DocumentFile): DocumentFile? = try {
+        root.findFile(APP_TRASH_DIR_NAME)?.takeIf { it.isDirectory }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** 统计目录内（递归）的文件数量与总字节数。 */
+    private fun summarizeDirectory(directory: DocumentFile): SystemTrashSummary {
+        var fileCount = 0
+        var totalBytes = 0L
+        fun visit(dir: DocumentFile) {
+            val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+            for (child in children) {
+                if (child.isDirectory) {
+                    visit(child)
+                } else {
+                    fileCount += 1
+                    totalBytes += child.length().coerceAtLeast(0L)
+                }
+            }
+        }
+        visit(directory)
+        return SystemTrashSummary(fileCount, totalBytes)
+    }
+
+    /** 删除目录内容并返回删除的文件数量与释放空间；目录本身由调用方删除。 */
+    private fun deleteDirectoryRecursively(directory: DocumentFile): Pair<Int, Long> {
+        var fileCount = 0
+        var freedBytes = 0L
+        val children = runCatching { directory.listFiles() }.getOrDefault(emptyArray())
+        for (child in children) {
+            if (child.isDirectory) {
+                val (count, bytes) = deleteDirectoryRecursively(child)
+                fileCount += count
+                freedBytes += bytes
+                runCatching { child.delete() }
+            } else {
+                val size = child.length().coerceAtLeast(0L)
+                if (deleteDocument(child)) {
+                    fileCount += 1
+                    freedBytes += size
+                }
+            }
+        }
+        return fileCount to freedBytes
+    }
+
+    /**
+     * 递归遍历系统回收站条目（含 `.Trash` 等目录）：名称或 SAF 文档 ID 带 `.trashed-` 前缀
+     * 的文件都会回调，由调用方确认后彻底删除。
+     */
+    private suspend fun walkSystemTrashed(
+        root: DocumentFile,
+        onFound: (DocumentFile, String) -> Unit
+    ) {
+        suspend fun visit(directory: DocumentFile, parentPath: String) {
+            coroutineContext.ensureActive()
+            val children = try {
+                directory.listFiles()
+            } catch (e: SecurityException) {
+                throw FolderAccessException("读取目录时授权失效，请重新授权")
+            } catch (e: Exception) {
+                throw FolderScanException(e.message ?: "读取目录失败")
+            }
+            for (child in children) {
+                coroutineContext.ensureActive()
+                val name = child.name ?: continue
+                val relativePath = if (parentPath.isEmpty()) name else "$parentPath/$name"
+                if (child.isDirectory) {
+                    visit(child, relativePath)
+                    continue
+                }
+                if (isSystemTrashedDocument(child, name)) onFound(child, relativePath)
+            }
+        }
+        visit(root, "")
+    }
+
+    /** 名称或 SAF 文档 ID 命中 `.trashed-` 前缀（MIUI 等 ROM 的展示名不含该前缀）。 */
+    private fun isSystemTrashedDocument(document: DocumentFile, name: String): Boolean {
+        if (MediaFileFilter.isSystemTrashed(name)) return true
+        val documentId = runCatching { DocumentsContract.getDocumentId(document.uri) }.getOrNull()
+        return documentId != null && documentId.split('/', ':', '\\')
+            .any { MediaFileFilter.isSystemTrashed(it) }
+    }
+
+    private fun deleteDocument(document: DocumentFile): Boolean {
+        val deleted = runCatching { document.delete() }.getOrDefault(false)
+        if (deleted) return true
+        return runCatching {
+            DocumentsContract.deleteDocument(context.contentResolver, document.uri)
+        }.getOrDefault(false)
+    }
+
+    private fun openMappingRoot(mapping: LocalFolderMapping): DocumentFile {
+        if (mapping.treeUri.isBlank()) {
+            throw FolderAccessException("本地目录授权不存在，请重新选择目录")
+        }
+        val root = try {
+            DocumentFile.fromTreeUri(context, Uri.parse(mapping.treeUri))
+        } catch (e: SecurityException) {
+            throw FolderAccessException("本地目录授权已失效，请重新授权")
+        } catch (e: Exception) {
+            throw FolderScanException(e.message ?: "无法打开本地目录")
+        }
+        if (root == null || !root.exists() || !root.isDirectory || !root.canRead()) {
+            throw FolderAccessException("本地目录不存在或不可读，请重新授权")
+        }
+        return root
+    }
+
     private suspend fun sha256(document: DocumentFile): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val input = try {
@@ -160,5 +338,8 @@ class FolderScanner(private val context: Context) {
     private companion object {
         const val MAX_HASH_BYTES = 200L * 1024L * 1024L
         const val HASH_BUFFER_SIZE = 64 * 1024
+
+        /** 旧版本遗留的应用恢复区目录名，扫描时跳过，清理回收站时整体删除。 */
+        const val APP_TRASH_DIR_NAME = ".photosync-trash"
     }
 }

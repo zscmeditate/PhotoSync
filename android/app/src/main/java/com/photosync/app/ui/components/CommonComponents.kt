@@ -1,5 +1,6 @@
 package com.photosync.app.ui.components
 
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.SyncProblem
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,12 +37,15 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -53,6 +58,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.photosync.app.ui.theme.AccentCyan
 import com.photosync.app.ui.theme.ErrorRed
 import com.photosync.app.ui.theme.OnSurfaceMuted
@@ -426,6 +433,58 @@ fun ConfirmBottomSheet(
         }
     }
 }
+
+/** 页面级加载遮罩：深色卡片浮在调暗的页面上，加载期间不可取消。 */
+@Composable
+fun LoadingOverlay(visible: Boolean, message: String) {
+    if (!visible) return
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+            usePlatformDefaultWidth = false
+        )
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = LoadingCardColor,
+            tonalElevation = 3.dp,
+            shadowElevation = 10.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(34.dp),
+                    strokeWidth = 3.dp,
+                    color = LoadingSpinnerColor,
+                    trackColor = Color.White.copy(alpha = 0.16f)
+                )
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.92f)
+                )
+            }
+        }
+    }
+}
+
+/** 页面内容在加载期间的渐入高斯模糊（Android 12 及以上生效，低版本自动忽略）。 */
+@Composable
+fun Modifier.loadingBlur(visible: Boolean, maxRadius: Dp = 14.dp): Modifier {
+    val radius by animateDpAsState(
+        targetValue = if (visible) maxRadius else 0.dp,
+        label = "loadingBlur"
+    )
+    return this.blur(radius)
+}
+
+private val LoadingCardColor = Color(0xFF2E3238)
+private val LoadingSpinnerColor = Color(0xFF8AB4F8)
 
 /** 圆形图标徽标（用于页面顶部 / 设备头像） */
 @Composable

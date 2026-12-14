@@ -120,8 +120,8 @@ fun DeviceListScreen() {
                 uiState is DeviceListUiState.Loading && devices.isEmpty() -> {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
+                            .weight(1f)
+                            .fillMaxWidth(),
                         contentAlignment = Alignment.Center
                     ) {
                         CircularProgressIndicator()
