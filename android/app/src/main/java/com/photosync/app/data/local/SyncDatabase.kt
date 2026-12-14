@@ -1,5 +1,6 @@
 package com.photosync.app.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -69,7 +70,13 @@ data class LocalSpace(
     /** 头像对应的服务端版本（coverUpdatedAt），用于判断是否需要重新下载。 */
     val coverVersion: String? = null,
     /** 本机最近一次加入申请的状态：pending / approved / rejected。 */
-    val joinRequestStatus: String? = null
+    val joinRequestStatus: String? = null,
+    /**
+     * 本机是否启用该空间的同步：只有启用的空间才会被自动/全局同步扫描与拉取，
+     * 避免升级或后台任务把其他空间的数据一起改动。默认关闭，由用户在空间详情手动开启。
+     */
+    @ColumnInfo(defaultValue = "0")
+    val syncEnabled: Boolean = false
 )
 
 @Dao
@@ -97,6 +104,14 @@ interface LocalSpaceDao {
 
     @Query("UPDATE local_spaces SET joinRequestStatus = :status WHERE id = :spaceId")
     suspend fun updateJoinRequestStatus(spaceId: String, status: String?)
+
+    /** 空间同步开关：关闭后该空间不参与自动/全局同步。 */
+    @Query("UPDATE local_spaces SET syncEnabled = :enabled WHERE id = :spaceId")
+    suspend fun updateSyncEnabled(spaceId: String, enabled: Boolean)
+
+    /** 参与同步的空间 id：全局同步只遍历这些空间。 */
+    @Query("SELECT id FROM local_spaces WHERE syncEnabled = 1")
+    suspend fun enabledSpaceIds(): List<String>
 
     @Query("DELETE FROM local_spaces WHERE id = :id")
     suspend fun deleteById(id: String)
@@ -329,7 +344,7 @@ interface LocalFileIndexDao {
         LocalPendingDeletion::class
     ],
     // 基线版本：历史迁移已合并，后续结构变化从 1 开始新增迁移
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class SyncDatabase : RoomDatabase() {
@@ -385,5 +400,15 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
 val MIGRATION_4_5 = object : Migration(4, 5) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE local_spaces ADD COLUMN joinRequestStatus TEXT")
+    }
+}
+
+/**
+ * v5 -> v6：空间级同步开关。历史数据统一置为关闭，
+ * 升级后必须由用户在空间详情手动开启，避免后台同步误动其他空间。
+ */
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE local_spaces ADD COLUMN syncEnabled INTEGER NOT NULL DEFAULT 0")
     }
 }

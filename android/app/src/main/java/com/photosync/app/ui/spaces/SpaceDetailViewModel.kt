@@ -74,6 +74,19 @@ class SpaceDetailViewModel(
     private val _resolvingBulkDelete = MutableStateFlow(false)
     val resolvingBulkDelete: StateFlow<Boolean> = _resolvingBulkDelete.asStateFlow()
 
+    /** 该空间是否已启用同步（本机设置）：关闭时不参与自动与全局同步，立即同步也会被拦截。 */
+    val syncEnabled: StateFlow<Boolean> = spaceRepository.observeSpace(spaceId)
+        .map { it?.syncEnabled == true }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** 开关同步：只有开启的空间才会被扫描与拉取，避免误动其他空间的数据。 */
+    fun setSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            spaceRepository.setSyncEnabled(spaceId, enabled)
+            _messages.emit(if (enabled) "已启用该空间的同步" else "已停用该空间的同步")
+        }
+    }
+
     /** 确认批量删除：把待确认记录转成删除任务并立即执行。 */
     fun confirmPendingDeletions() {
         if (_resolvingBulkDelete.value) return
@@ -101,8 +114,7 @@ class SpaceDetailViewModel(
             _resolvingBulkDelete.value = true
             try {
                 syncRepository.cancelPendingDeletions(spaceId)
-                scheduleSync()
-                _messages.emit("已保留云端文件，稍后会重新下载回本地")
+                _messages.emit("已保留云端文件，点击「立即同步」后会重新下载回本地")
             } finally {
                 _resolvingBulkDelete.value = false
             }
@@ -187,8 +199,7 @@ class SpaceDetailViewModel(
         viewModelScope.launch {
             syncRepository.retryTask(task.id)
             closeTaskFailureDetail()
-            scheduleSync()
-            _messages.emit("已重新排队：${task.remoteRelativePath.substringAfterLast('/')}")
+            _messages.emit("已重新排队：${task.remoteRelativePath.substringAfterLast('/')}，请点击「立即同步」执行")
         }
     }
 
@@ -218,11 +229,10 @@ class SpaceDetailViewModel(
             if (error == null) {
                 syncRepository.cancelTask(task.id)
                 closeTaskFailureDetail()
-                scheduleSync()
                 _messages.emit(
                     when (action) {
-                        FileResolveAction.KEEP_LOCAL -> "已保留本地版本，正在覆盖云端"
-                        FileResolveAction.KEEP_CLOUD -> "已保留云端版本，将重新下载"
+                        FileResolveAction.KEEP_LOCAL -> "已保留本地版本，请点击「立即同步」覆盖云端"
+                        FileResolveAction.KEEP_CLOUD -> "已保留云端版本，请点击「立即同步」重新下载"
                         FileResolveAction.DELETE_BOTH -> "已删除本地与云端文件"
                     }
                 )
@@ -265,10 +275,9 @@ class SpaceDetailViewModel(
             } finally {
                 _resolvingAllDuplicateNames.value = false
             }
-            if (resolved > 0) scheduleSync()
             _messages.emit(
                 if (failed == 0) {
-                    "已将 $resolved 个重名任务设为云端优先，将重新下载"
+                    "已将 $resolved 个重名任务设为云端优先，请点击「立即同步」重新下载"
                 } else {
                     "已处理 $resolved 个重名任务，$failed 个处理失败"
                 }
@@ -304,10 +313,9 @@ class SpaceDetailViewModel(
             } finally {
                 _resolvingAllDuplicateNames.value = false
             }
-            if (resolved > 0) scheduleSync()
             _messages.emit(
                 if (failed == 0) {
-                    "已将 $resolved 个失败任务设为较大文件优先"
+                    "已将 $resolved 个失败任务设为较大文件优先，请点击「立即同步」执行"
                 } else {
                     "已处理 $resolved 个失败任务，$failed 个处理失败"
                 }
@@ -405,7 +413,7 @@ class SpaceDetailViewModel(
     private suspend fun finishPendingBindingIfNeeded() {
         when (val result = spaceRepository.finishPendingBinding(spaceId)) {
             is ApiResult.Success -> result.data?.let { mapping ->
-                _messages.emit("已加入空间，目录已绑定")
+                _messages.emit("已加入空间，目录已绑定；打开「本地目录」右上角开关后开始同步")
                 spaceRepository.scanMapping(mapping.id)
                 scheduleSync()
             }
@@ -439,6 +447,11 @@ class SpaceDetailViewModel(
     /** 立即同步：前台时直接调用 SyncEngine（绕过 WorkManager 的调度延迟），同时排一个后台 Work 兜底。 */
     fun syncNow() {
         if (_syncing.value) return
+        if (!syncEnabled.value) {
+            // 未启用的空间不参与任何同步：避免用户在其他空间误触后改动云端/本地数据。
+            viewModelScope.launch { _messages.emit("该空间未启用同步，请先打开「本地目录」右上角的开关") }
+            return
+        }
         if (backgroundSyncing.value) {
             // 后台同步正在执行（含扫描），再点一次只会排队并重复扫描，直接提示即可。
             viewModelScope.launch { _messages.emit("正在同步中，请稍候") }
@@ -469,6 +482,11 @@ class SpaceDetailViewModel(
     /** 刷新：仅执行队列中已存在的任务（下载/上传/变更），不扫描、不拉取新变更，与「立即同步」区分。 */
     fun runQueuedTasks() {
         if (_syncing.value) return
+        if (!syncEnabled.value) {
+            // 未启用的空间连遗留队列也不执行，保持「开关关闭=完全不参与同步」。
+            viewModelScope.launch { _messages.emit("该空间未启用同步，请先打开「本地目录」右上角的开关") }
+            return
+        }
         appScope.launch {
             _syncing.value = true
             try {
@@ -489,8 +507,7 @@ class SpaceDetailViewModel(
     fun retryTask(task: LocalSyncTask) {
         viewModelScope.launch {
             syncRepository.retryTask(task.id)
-            scheduleSync()
-            _messages.emit("已重新排队：${task.remoteRelativePath.substringAfterLast('/')}")
+            _messages.emit("已重新排队：${task.remoteRelativePath.substringAfterLast('/')}，请点击「立即同步」执行")
         }
     }
 
@@ -528,8 +545,7 @@ class SpaceDetailViewModel(
                 return@launch
             }
             failed.forEach { syncRepository.retryTask(it.id) }
-            scheduleSync()
-            _messages.emit("已重新排队 ${failed.size} 个失败任务")
+            _messages.emit("已重新排队 ${failed.size} 个失败任务，请点击「立即同步」执行")
         }
     }
 

@@ -57,6 +57,29 @@ export interface EventDto {
   payload: SyncEventPayload;
 }
 
+/**
+ * 快照同步条目：自游标以来被改动过的某个文件的「终态」。
+ * 同一文件在一批事件里被多次改动（甚至改名、删除后恢复）只出现一次，
+ * 因此重命名链、同名删除+新建、原子交换都在服务端自然消解。
+ */
+export interface SnapshotEntryDto {
+  fileId: string;
+  relativePath: string;
+  deleted: boolean;
+  version: number;
+  size: string;
+  sha256: string;
+  /** 已删除文件不提供对象；客户端只按路径清理本地副本。 */
+  objectId: string | null;
+  /** 该文件最后一次被改动的 revision，按升序输出。 */
+  revision: string;
+  lastModifiedByDeviceId: string;
+}
+
+/** 快照推导的事件扫描页大小与文件查询分批大小。 */
+const SNAPSHOT_EVENT_PAGE_SIZE = 500;
+const SNAPSHOT_FILE_CHUNK_SIZE = 500;
+
 /** 当前支持的同步操作类型；未知类型由 service 返回 OPERATION_UNSUPPORTED。 */
 export const SUPPORTED_OPERATION_TYPES = [
   'file_created',
@@ -368,6 +391,79 @@ export class SyncService {
       nextRevision: nextRevision.toString(),
       hasMore,
       serverRevision: serverRevision.toString(),
+    };
+  }
+
+  /**
+   * 快照同步：返回 (sinceRevision, serverRevision] 内被改动过的文件的终态。
+   * 先按页扫描事件收集「fileId → 最后一次改动 revision」，再批量取文件行（含墓碑），
+   * 因此同一文件的多次改动、重命名链、同名删除后新建都只体现为一条终态。
+   */
+  async getSnapshotChanges(
+    userId: string,
+    spaceId: string,
+    deviceId: string,
+    sinceRevision: bigint,
+  ): Promise<{ asOfRevision: string; serverRevision: string; entries: SnapshotEntryDto[] }> {
+    await this.requireSpaceDevice(userId, spaceId, deviceId);
+    const serverRevision = await this.deps.sync.getSpaceRevision(spaceId);
+    if (serverRevision === null) {
+      throw spaceNotFound();
+    }
+    // 游标比服务端还新（服务端数据被重建等异常）：退化成从头扫描，让客户端自愈。
+    let cursor = sinceRevision > serverRevision ? 0n : sinceRevision;
+
+    const touched = new Map<string, bigint>();
+    while (cursor < serverRevision) {
+      const batch = await this.deps.sync.listEvents(
+        spaceId,
+        cursor,
+        serverRevision,
+        SNAPSHOT_EVENT_PAGE_SIZE,
+      );
+      if (batch.length === 0) break;
+      for (const event of batch) {
+        const fileId = event.payload.fileId;
+        if (fileId) touched.set(fileId, event.revision);
+        cursor = event.revision;
+      }
+    }
+
+    const fileIds = [...touched.keys()];
+    const files = new Map<string, CommittedFileRecord>();
+    for (let offset = 0; offset < fileIds.length; offset += SNAPSHOT_FILE_CHUNK_SIZE) {
+      const chunk = fileIds.slice(offset, offset + SNAPSHOT_FILE_CHUNK_SIZE);
+      for (const file of await this.deps.sync.listFilesByIds(spaceId, chunk)) {
+        files.set(file.id, file);
+      }
+    }
+
+    const entries: SnapshotEntryDto[] = [];
+    for (const file of files.values()) {
+      const revision = touched.get(file.id);
+      if (revision === undefined) continue;
+      entries.push({
+        fileId: file.id,
+        relativePath: file.relativePath,
+        deleted: file.isDeleted,
+        version: file.version,
+        size: file.isDeleted ? '0' : file.size.toString(),
+        sha256: file.isDeleted ? '' : file.sha256,
+        objectId: file.isDeleted ? null : file.objectId,
+        revision: revision.toString(),
+        lastModifiedByDeviceId: file.lastModifiedByDeviceId,
+      });
+    }
+    entries.sort((left, right) => {
+      const a = BigInt(left.revision);
+      const b = BigInt(right.revision);
+      if (a !== b) return a < b ? -1 : 1;
+      return left.fileId.localeCompare(right.fileId);
+    });
+    return {
+      asOfRevision: serverRevision.toString(),
+      serverRevision: serverRevision.toString(),
+      entries,
     };
   }
 

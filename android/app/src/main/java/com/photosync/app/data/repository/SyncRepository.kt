@@ -78,6 +78,11 @@ class SyncRepository(
 
     suspend fun spaceIds(): List<String> = spaceDao.getAll().map { it.id }
 
+    /** 参与同步的空间：用户手动开启开关的空间，自动/全局同步只遍历这些空间。 */
+    suspend fun enabledSpaceIds(): List<String> = spaceDao.enabledSpaceIds()
+
+    suspend fun isSyncEnabled(spaceId: String): Boolean = spaceDao.getById(spaceId)?.syncEnabled == true
+
     /** 空间名称：通知栏进度展示用。 */
     suspend fun spaceName(spaceId: String): String? = spaceDao.getById(spaceId)?.name
 

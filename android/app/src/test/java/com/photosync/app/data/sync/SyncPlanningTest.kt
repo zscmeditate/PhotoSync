@@ -4,6 +4,7 @@ import com.photosync.app.data.local.FileSyncStatus
 import com.photosync.app.data.local.LocalFileIndex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -156,6 +157,176 @@ class SyncPlanningTest {
             )
         )
     }
+
+    @Test
+    fun snapshotPlanner_onlyMaterializesDifferencesAgainstLocalIndex() {
+        val rule = SyncMappingRule("m", onlyMedia = false)
+
+        // 云端新增：本地无索引 → 下载
+        val created = RemoteSnapshotPlanner.plan(
+            entries = listOf(entry("a", "DCIM/a.jpg", "5")),
+            mappings = listOf(rule),
+            localFiles = emptyList()
+        )
+        assertEquals(1, created.size)
+        assertEquals("file_created", created[0].event.type)
+        assertEquals("DCIM/a.jpg", created[0].event.payload?.relativePath)
+        assertEquals("snap:dl:a:5:DCIM/a.jpg", created[0].event.revision)
+        assertEquals("5", created[0].entryRevision)
+
+        // 本地索引已与云端一致 → 空操作
+        assertTrue(
+            RemoteSnapshotPlanner.plan(
+                entries = listOf(entry("a", "DCIM/a.jpg", "5")),
+                mappings = listOf(rule),
+                localFiles = listOf(local("a", "DCIM/a.jpg", 1))
+            ).isEmpty()
+        )
+
+        // 内容变化 → 覆盖下载
+        val updated = RemoteSnapshotPlanner.plan(
+            entries = listOf(entry("a", "DCIM/a.jpg", "6", version = 2)),
+            mappings = listOf(rule),
+            localFiles = listOf(local("a", "DCIM/a.jpg", 1))
+        )
+        assertEquals(listOf("file_updated"), updated.map { it.event.type })
+        assertEquals(2, updated[0].event.payload?.version)
+
+        // 云端删除：本地仍绑定同一 fileId 才清理；本地没有索引时是空操作
+        val deleted = RemoteSnapshotPlanner.plan(
+            entries = listOf(entry("a", "DCIM/a.jpg", "7", version = 2, deleted = true)),
+            mappings = listOf(rule),
+            localFiles = listOf(local("a", "DCIM/a.jpg", 2))
+        )
+        assertEquals(listOf("file_deleted"), deleted.map { it.event.type })
+        assertEquals("DCIM/a.jpg", deleted[0].event.payload?.relativePath)
+        assertTrue(
+            RemoteSnapshotPlanner.plan(
+                entries = listOf(entry("a", "DCIM/a.jpg", "7", version = 2, deleted = true)),
+                mappings = listOf(rule),
+                localFiles = emptyList()
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun snapshotPlanner_movesLocallyWhenTargetPathIsFree() {
+        val actions = RemoteSnapshotPlanner.plan(
+            entries = listOf(entry("a", "2026/b.jpg", "9", version = 1)),
+            mappings = listOf(SyncMappingRule("m", onlyMedia = false)),
+            localFiles = listOf(local("a", "b.jpg", 1))
+        )
+        assertEquals(listOf("file_renamed"), actions.map { it.event.type })
+        assertEquals("b.jpg", actions[0].event.payload?.oldPath)
+        assertEquals("2026/b.jpg", actions[0].event.payload?.newPath)
+    }
+
+    @Test
+    fun snapshotPlanner_resolvesAtomicSwapIntoDeleteThenDownload() {
+        val rule = SyncMappingRule("m", onlyMedia = false)
+        // 两台文件互换路径：终态是 a→B、b→A，直接改名会互相占用目标路径。
+        val actions = RemoteSnapshotPlanner.plan(
+            entries = listOf(
+                entry("a", "B.jpg", "10", version = 1),
+                entry("b", "A.jpg", "11", version = 1)
+            ),
+            mappings = listOf(rule),
+            localFiles = listOf(local("a", "A.jpg", 1), local("b", "B.jpg", 1))
+        )
+        assertEquals(
+            listOf("file_deleted", "file_deleted", "file_created", "file_created"),
+            actions.map { it.event.type }
+        )
+        // 先腾出两条路径，再按终态下载
+        assertEquals(listOf("A.jpg", "B.jpg"), actions.take(2).map { it.event.payload?.relativePath })
+        assertEquals(
+            listOf("B.jpg", "A.jpg"),
+            actions.drop(2).map { it.event.payload?.relativePath }
+        )
+        assertEquals(listOf("10", "11", "10", "11"), actions.map { it.entryRevision })
+    }
+
+    @Test
+    fun snapshotPlanner_degradesRenameChainToDeleteThenDownload() {
+        val rule = SyncMappingRule("m", onlyMedia = false)
+        // a: A→B（目标被同批的 b 占用）, b: B→C（目标空闲，纯本地移动）
+        val actions = RemoteSnapshotPlanner.plan(
+            entries = listOf(
+                entry("a", "B.jpg", "20", version = 1),
+                entry("b", "C.jpg", "21", version = 1)
+            ),
+            mappings = listOf(rule),
+            localFiles = listOf(local("a", "A.jpg", 1), local("b", "B.jpg", 1))
+        )
+        assertEquals(
+            listOf(
+                "file_deleted",
+                "file_renamed",
+                "file_created"
+            ),
+            actions.map { it.event.type }
+        )
+        assertEquals("A.jpg", actions[0].event.payload?.relativePath)
+        assertEquals("B.jpg", actions[1].event.payload?.oldPath)
+        assertEquals("C.jpg", actions[1].event.payload?.newPath)
+        assertEquals("B.jpg", actions[2].event.payload?.relativePath)
+    }
+
+    @Test
+    fun snapshotPlanner_revisionKeyDistinguishesRepeatedRenamesAtSameVersion() {
+        val rule = SyncMappingRule("m", onlyMedia = false)
+        fun planAt(revision: String) = RemoteSnapshotPlanner.plan(
+            entries = listOf(entry("a", "B.jpg", revision, version = 1)),
+            mappings = listOf(rule),
+            localFiles = listOf(local("a", "A.jpg", 1))
+        ).single()
+
+        // 改名不增加版本号：A→B 再次发生时 version 仍是 1，只能靠条目 revision 区分任务，
+        // 否则会命中上一轮已完成的改名任务而被静默跳过。
+        val first = planAt("10")
+        val second = planAt("12")
+        assertEquals("file_renamed", first.event.type)
+        assertEquals(first.event.payload?.version, second.event.payload?.version)
+        assertNotEquals(first.event.revision, second.event.revision)
+    }
+
+    @Test
+    fun previousRevision_stepsBackOneWithoutUnderflow() {
+        assertEquals("11", DecimalContract.previous("12"))
+        assertEquals("0", DecimalContract.previous("1"))
+        assertEquals("0", DecimalContract.previous("0"))
+        assertEquals("99", DecimalContract.previous("100"))
+    }
+
+    private fun entry(
+        fileId: String,
+        path: String,
+        revision: String,
+        version: Int = 1,
+        deleted: Boolean = false
+    ) = RemoteSnapshotEntry(
+        fileId = fileId,
+        relativePath = path,
+        deleted = deleted,
+        version = version,
+        size = if (deleted) 0L else 10L,
+        sha256 = if (deleted) null else "sha-$fileId-$version",
+        objectId = if (deleted) null else "obj-$fileId",
+        revision = revision
+    )
+
+    private fun local(
+        fileId: String,
+        path: String,
+        version: Int,
+        mappingId: String = "m"
+    ) = SnapshotLocalFile(
+        mappingId = mappingId,
+        relativePath = path,
+        fileId = fileId,
+        remoteVersion = version,
+        sha256 = "sha-$fileId-$version"
+    )
 
     @Test
     fun existingLocal_neverOverwritesDifferentContent() {

@@ -194,7 +194,8 @@ class SyncEngine(
         // 不加全局锁，各设备以文件为颗粒度并行同步。
         // 远端文件是幂等的：不同设备不会同时上传同一路径（上传前会校验远端是否已变更），
         // 同一文件的下载/上传也不会互相覆盖——写冲突在路径冲突处理里解决。
-        val spaceIds = repository.spaceIds()
+        // 只同步用户手动开启开关的空间：其余空间的数据完全不参与自动/全局同步。
+        val spaceIds = repository.enabledSpaceIds()
         try {
             var result = SyncRunResult.SUCCESS
             for ((index, spaceId) in spaceIds.withIndex()) {
@@ -363,7 +364,12 @@ class SyncEngine(
         val deviceId = repository.currentDeviceId() ?: return SyncRunResult.FAILURE
         try {
             var result = SyncRunResult.SUCCESS
-            val targetSpaces = if (scopeSpaceId.isNullOrBlank()) repository.spaceIds() else listOf(scopeSpaceId)
+            // 全局执行队列时同样只处理启用同步的空间，未启用空间的遗留任务保持原样。
+            val targetSpaces = if (scopeSpaceId.isNullOrBlank()) {
+                repository.enabledSpaceIds()
+            } else {
+                listOf(scopeSpaceId)
+            }
             for (spaceId in targetSpaces) {
                 beginSession(spaceId)
                 try {
@@ -413,6 +419,9 @@ class SyncEngine(
      *   还会让目录状态在「扫描中/正常」之间反复翻转。
      */
     suspend fun syncSpace(spaceId: String, skipLocalScan: Boolean = false): SyncRunResult {
+        // 空间未启用同步时一律不执行：WorkManager 兜底任务、旧版排队的请求都按此拦截，
+        // 避免用户没开启的空间被后台闯进去扫描或拉取。
+        if (!repository.isSyncEnabled(spaceId)) return SyncRunResult.SUCCESS
         _syncingSpaceIds.update { it + spaceId }
         try {
             return syncMutex.withLock {
@@ -977,6 +986,11 @@ class SyncEngine(
         return failUpload(task, failure.code ?: "MUTATION_REQUEST_FAILED", failure.message)
     }
 
+    /**
+     * 拉取云端变更：服务端返回「自游标以来受影响文件的终态」快照，本地用索引做 diff，
+     * 产出有序动作（删除 → 改名 → 下载）。重命名链、同名删除+新建、原子交换在服务端
+     * 就已消解，本地不再逐条重放事件，也就不会出现互相占用目标路径的死锁。
+     */
     private suspend fun pullChanges(
         spaceId: String,
         deviceId: String,
@@ -1014,103 +1028,104 @@ class SyncEngine(
                     )
                 )
             }
-            var cursorRevision = since ?: "0"
+            val cursorRevision = since ?: "0"
             DecimalContract.revision(cursorRevision)
             val rules = mappings.map {
                 SyncMappingRule(it.id, it.onlyMedia)
             }
-            // 阶段一：先拉取全部远端事件（只读、不确认），逐页校验游标契约。
-            val events = mutableListOf<SyncEventDto>()
-            var previous = cursorRevision
-            while (true) {
-                val changes = when (
-                    val result = apiCall { api.getChanges(spaceId, deviceId, cursorRevision, PAGE_SIZE) }
-                ) {
-                    is ApiResult.Failure -> return if (result.isNetwork) {
-                        SyncRunResult.RETRY
-                    } else {
-                        SyncRunResult.FAILURE
-                    }
-                    is ApiResult.Success -> result.data
-                }
-                DecimalContract.revision(changes.serverRevision)
-                DecimalContract.revision(changes.nextRevision)
-                if (changes.events.isEmpty()) {
-                    if (events.isEmpty()) {
-                        if (changes.hasMore ||
-                            DecimalContract.compareRevisions(changes.nextRevision, cursorRevision) != 0
-                        ) {
-                            return SyncRunResult.FAILURE
-                        }
-                        repository.saveCursor(
-                            LocalSyncCursor(
-                                spaceId,
-                                deviceId,
-                                cursorRevision,
-                                changes.serverRevision,
-                                System.currentTimeMillis()
-                            )
-                        )
-                        return SyncRunResult.SUCCESS
-                    }
-                    // 尾页为空：已收集的事件进入处理阶段，游标随逐条确认推进。
-                    if (changes.hasMore ||
-                        DecimalContract.compareRevisions(changes.nextRevision, previous) != 0
-                    ) {
-                        return SyncRunResult.FAILURE
-                    }
-                    break
-                }
-                for (event in changes.events) {
-                    val revision = DecimalContract.revision(event.revision)
-                    if (DecimalContract.compareRevisions(revision, previous) <= 0) {
-                        return SyncRunResult.FAILURE
-                    }
-                    events.add(event)
-                    previous = revision
-                }
-                if (DecimalContract.compareRevisions(changes.nextRevision, previous) != 0) {
-                    return SyncRunResult.FAILURE
-                }
-                if (!changes.hasMore) break
-                cursorRevision = previous
-            }
 
-            // 阶段二：先为所有对象事件预建持久化下载任务、为删除事件预建 DELETE 标记任务
-            // （均不执行），任务中心因此能一次列出整批待下载/待删除清单与剩余数量，
-            // 而不是执行一条才冒出一条。
-            for (event in events) {
-                val payload = event.payload ?: continue
-                when (event.type) {
-                    in OBJECT_EVENT_TYPES -> planObjectEventTask(spaceId, deviceId, rules, event, payload)
-                    "file_deleted" -> planDeleteEventTask(spaceId, deviceId, rules, event, payload)
+            // 阶段一：拉取快照（只读、不确认），并校验水位契约。
+            val snapshot = when (
+                val result = apiCall { api.getSyncSnapshot(spaceId, deviceId, cursorRevision) }
+            ) {
+                is ApiResult.Failure -> return if (result.isNetwork) {
+                    SyncRunResult.RETRY
+                } else {
+                    SyncRunResult.FAILURE
+                }
+                is ApiResult.Success -> result.data
+            }
+            val asOfRevision = DecimalContract.revision(snapshot.asOfRevision)
+            DecimalContract.revision(snapshot.serverRevision)
+            if (DecimalContract.compareRevisions(asOfRevision, cursorRevision) < 0) {
+                return SyncRunResult.FAILURE
+            }
+            val entries = snapshot.entries.map { entry ->
+                DecimalContract.revision(entry.revision)
+                RemoteSnapshotEntry(
+                    fileId = entry.fileId,
+                    relativePath = entry.relativePath,
+                    deleted = entry.deleted,
+                    version = entry.version,
+                    size = entry.size?.let { DecimalContract.long(it, "snapshot.entry.size") } ?: 0L,
+                    sha256 = entry.sha256?.takeIf { it.isNotBlank() },
+                    objectId = entry.objectId,
+                    revision = entry.revision
+                )
+            }
+            val localFiles = ArrayList<SnapshotLocalFile>()
+            for (mapping in mappings) {
+                for (file in repository.files(mapping.id)) {
+                    localFiles += SnapshotLocalFile(
+                        mappingId = file.mappingId,
+                        relativePath = file.relativePath,
+                        fileId = file.remoteFileId,
+                        remoteVersion = file.remoteVersion,
+                        sha256 = file.sha256
+                    )
+                }
+            }
+            val actions = RemoteSnapshotPlanner.plan(entries, rules, localFiles)
+
+            // 阶段二：先为所有动作预建持久化任务（不执行），任务中心因此能一次列出
+            // 整批待下载/待删除清单与剩余数量，而不是执行一条才冒出一条。
+            for (action in actions) {
+                val payload = action.event.payload ?: continue
+                when (action.event.type) {
+                    in OBJECT_EVENT_TYPES ->
+                        planObjectEventTask(spaceId, deviceId, rules, action.event, payload)
+                    "file_deleted" ->
+                        planDeleteEventTask(spaceId, deviceId, rules, action.event, payload)
                 }
             }
 
-            // 阶段三：逐个处理并确认；游标随确认推进，失败时保持不动（下次重拉重试）。
-            // 永久失败只阻断游标，后续独立事件仍可执行并落库，但一律不确认；
-            // 否则前面一个路径冲突会让后面已预建的删除任务永远停在等待状态。
-            var eventFailed = false
-            for (event in events) {
-                val revision = DecimalContract.revision(event.revision)
-                val phaseName = event.payload?.newFileName
-                    ?: event.payload?.fileName
-                    ?: event.payload?.newPath
-                    ?: event.payload?.relativePath
+            // 阶段三：按 删除 → 改名 → 下载 的顺序逐个执行。
+            // 同一快照条目的多个动作互相依赖（先删旧路径/旧副本，再下载终态）：
+            // 前一个动作永久失败时跳过该条目的其余动作，避免半应用（例如删除失败仍下载新路径，
+            // 留下两条索引绑定同一 fileId）。这些动作本轮不确认，下一轮重新规划。
+            var failedEntryRevision: String? = null
+            val failedEntries = HashSet<String>()
+            for (action in actions) {
+                if (action.entryRevision in failedEntries) continue
+                val payload = action.event.payload
+                val phaseName = payload?.newFileName ?: payload?.fileName
                 if (phaseName.isNullOrBlank()) {
                     setPhase("正在应用云端变更…")
                 } else {
                     setPhase("正在应用云端变更：$phaseName")
                 }
-                when (processEvent(spaceId, deviceId, rules, event)) {
+                when (processEvent(spaceId, deviceId, rules, action.event)) {
                     SyncRunResult.SUCCESS -> Unit
                     SyncRunResult.RETRY -> return SyncRunResult.RETRY
-                    SyncRunResult.FAILURE -> eventFailed = true
+                    SyncRunResult.FAILURE -> {
+                        failedEntries += action.entryRevision
+                        val current = failedEntryRevision
+                        if (current == null ||
+                            DecimalContract.compareRevisions(action.entryRevision, current) < 0
+                        ) {
+                            failedEntryRevision = action.entryRevision
+                        }
+                    }
                 }
-                if (eventFailed) continue
+            }
+
+            // 单次确认：全部成功则推进到快照水位；有永久失败则只推进到最早失败条目的前一条。
+            // 下一轮重新规划时，已经生效的动作在本地状态下是空操作，重放安全。
+            val target = failedEntryRevision?.let { DecimalContract.previous(it) } ?: asOfRevision
+            if (DecimalContract.compareRevisions(target, cursorRevision) > 0) {
                 val ack = when (
                     val result = apiCall {
-                        api.acknowledgeChanges(spaceId, SyncAckRequest(deviceId, revision))
+                        api.acknowledgeChanges(spaceId, SyncAckRequest(deviceId, target))
                     }
                 ) {
                     is ApiResult.Failure -> return if (result.isNetwork) {
@@ -1120,14 +1135,8 @@ class SyncEngine(
                     }
                     is ApiResult.Success -> result.data
                 }
-                DecimalContract.revision(ack.lastAppliedRevision)
+                val appliedRevision = DecimalContract.revision(ack.lastAppliedRevision)
                 DecimalContract.revision(ack.serverRevision)
-                val appliedRevision = ack.lastAppliedRevision
-                if (DecimalContract.compareRevisions(appliedRevision, revision) < 0) {
-                    return SyncRunResult.FAILURE
-                }
-                // 服务端记录的本设备进度比本次上报更靠后（例如上次确认后本地游标未落库），
-                // 采纳服务端进度而不是判失败，避免本地游标永远写不进去、每次从头重放历史事件。
                 repository.saveCursor(
                     LocalSyncCursor(
                         spaceId,
@@ -1137,18 +1146,26 @@ class SyncEngine(
                         System.currentTimeMillis()
                     )
                 )
-                if (DecimalContract.compareRevisions(appliedRevision, revision) > 0) {
-                    // 剩余事件都已被本设备确认过，无需继续应用；下一轮从服务端进度继续。
-                    return SyncRunResult.SUCCESS
-                }
+            } else {
+                // 没有可推进的进度（失败条目就在游标处）：只刷新服务端水位。
+                repository.saveCursor(
+                    LocalSyncCursor(
+                        spaceId,
+                        deviceId,
+                        cursorRevision,
+                        snapshot.serverRevision,
+                        System.currentTimeMillis()
+                    )
+                )
             }
-            return if (eventFailed) SyncRunResult.FAILURE else SyncRunResult.SUCCESS
+            return if (failedEntryRevision == null) SyncRunResult.SUCCESS else SyncRunResult.FAILURE
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             return SyncRunResult.FAILURE
         }
     }
+
 
     /**
      * 规划阶段：为对象事件预建持久化下载任务，只落库不执行任何副作用。
@@ -2704,7 +2721,6 @@ class SyncEngine(
 
     private companion object {
         const val PART_SIZE = 8L * 1024L * 1024L
-        const val PAGE_SIZE = 100
         const val MAX_MANIFEST_FILES = 10000
         const val OBJECT_NOT_FOUND = "OBJECT_NOT_FOUND"
 

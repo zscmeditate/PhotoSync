@@ -1,6 +1,7 @@
 package com.photosync.app.ui.activity
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -151,13 +152,22 @@ fun ActivityScreen(spaceId: String? = null, onBack: () -> Unit) {
 }
 
 @Composable
-fun ActivityRow(task: LocalSyncTask, spaceName: String? = null) {
+fun ActivityRow(task: LocalSyncTask, spaceName: String? = null, onClick: (() -> Unit)? = null) {
     val color = TaskPresentation.stateColor(task.state)
     val error = TaskPresentation.errorText(task.error)
+    val shape = RoundedCornerShape(14.dp)
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = shape,
         color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (onClick != null) {
+                    Modifier.clip(shape).clickable(onClick = onClick)
+                } else {
+                    Modifier
+                }
+            )
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             // 用 Row 的最小固有高度撑满，使右侧状态贴顶、空间标签贴底

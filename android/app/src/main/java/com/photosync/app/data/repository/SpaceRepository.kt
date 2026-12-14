@@ -105,6 +105,12 @@ class SpaceRepository(
 
     fun currentDeviceId(): String? = tokenStore.currentDeviceId()
 
+    /** 开启/关闭该空间的同步：关闭后不参与自动与全局同步，只有该空间的显式操作才可用。 */
+    suspend fun setSyncEnabled(spaceId: String, enabled: Boolean) =
+        spaceDao.updateSyncEnabled(spaceId, enabled)
+
+    suspend fun isSyncEnabled(spaceId: String): Boolean = spaceDao.getById(spaceId)?.syncEnabled == true
+
     suspend fun getSpace(spaceId: String): LocalSpace? = spaceDao.getById(spaceId)
 
     /**
@@ -845,7 +851,9 @@ class SpaceRepository(
         lastSyncedAt = existing?.lastSyncedAt,
         coverPath = existing?.coverPath,
         coverVersion = coverUpdatedAt,
-        joinRequestStatus = joinRequestStatus ?: existing?.joinRequestStatus
+        joinRequestStatus = joinRequestStatus ?: existing?.joinRequestStatus,
+        // 同步开关是本机设置，服务端刷新时必须保留，否则每次刷新都会被重置。
+        syncEnabled = existing?.syncEnabled ?: false
     )
 
     private fun MappingDto.toLocal(existing: LocalFolderMapping?) = LocalFolderMapping(

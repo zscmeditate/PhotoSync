@@ -52,6 +52,10 @@ const ackBodySchema = z.object({
   deviceId: uuidSchema,
   lastAppliedRevision: z.string().regex(/^[0-9]+$/),
 });
+const snapshotQuerySchema = z.object({
+  deviceId: uuidSchema,
+  sinceRevision: z.string().regex(/^[0-9]+$/).optional().default('0'),
+});
 const fileByPathQuerySchema = z.object({
   deviceId: uuidSchema,
   relativePath: z
@@ -199,6 +203,79 @@ const syncRoutes: FastifyPluginAsync<SyncRoutesOptions> = async (app, opts) => {
         query.deviceId,
         BigInt(query.sinceRevision),
         query.limit,
+      );
+    },
+  );
+
+  app.get(
+    '/spaces/:spaceId/changes/snapshot',
+    {
+      preHandler: auth,
+      schema: {
+        tags: ['sync'],
+        summary: '拉取自游标以来受影响文件的终态快照（重命名链/原子交换在服务端消解）',
+        security: bearerSecurity,
+        params: spaceParams,
+        querystring: {
+          type: 'object',
+          required: ['deviceId'],
+          additionalProperties: false,
+          properties: {
+            deviceId: { type: 'string' },
+            sinceRevision: { type: 'string', pattern: '^[0-9]+$', default: '0' },
+          },
+        },
+        response: {
+          200: {
+            type: 'object',
+            required: ['asOfRevision', 'serverRevision', 'entries'],
+            additionalProperties: false,
+            properties: {
+              asOfRevision: { type: 'string' },
+              serverRevision: { type: 'string' },
+              entries: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  required: [
+                    'fileId',
+                    'relativePath',
+                    'deleted',
+                    'version',
+                    'size',
+                    'sha256',
+                    'objectId',
+                    'revision',
+                    'lastModifiedByDeviceId',
+                  ],
+                  additionalProperties: false,
+                  properties: {
+                    fileId: { type: 'string' },
+                    relativePath: { type: 'string' },
+                    deleted: { type: 'boolean' },
+                    version: { type: 'integer' },
+                    size: { type: 'string' },
+                    sha256: { type: 'string' },
+                    objectId: { type: 'string', nullable: true },
+                    revision: { type: 'string' },
+                    lastModifiedByDeviceId: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          ...commonErrors,
+        },
+      },
+    },
+    async (request: FastifyRequest) => {
+      const spaceId = spaceIdOf(request.params);
+      const query = parse(snapshotQuerySchema, request.query);
+      return opts.syncService.getSnapshotChanges(
+        authUserId(request),
+        spaceId,
+        query.deviceId,
+        BigInt(query.sinceRevision),
       );
     },
   );

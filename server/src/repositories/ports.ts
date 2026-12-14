@@ -590,6 +590,8 @@ export interface SyncRepository {
   getStatus(spaceId: string, deviceId: string): Promise<SyncStatusRecord | null>;
   findObject(objectId: string): Promise<DownloadObjectRecord | null>;
   findFileById(fileId: string): Promise<CommittedFileRecord | null>;
+  /** 按 fileId 批量读取文件行；包含软删除（墓碑）行，供快照同步推导终态。 */
+  listFilesByIds(spaceId: string, fileIds: string[]): Promise<CommittedFileRecord[]>;
   /** 查找空间内指定路径的活动（未删除）文件。 */
   findFileByPath(spaceId: string, relativePath: string): Promise<CommittedFileRecord | null>;
   listFileVersions(fileId: string): Promise<FileVersionRecord[]>;

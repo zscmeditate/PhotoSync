@@ -2,6 +2,9 @@ package com.photosync.app.data.sync
 
 import com.photosync.app.data.local.FileSyncStatus
 import com.photosync.app.data.local.LocalFileIndex
+import com.photosync.app.data.remote.SyncEventDto
+import com.photosync.app.data.remote.SyncEventPayloadDto
+import java.math.BigInteger
 import java.util.Locale
 
 class SyncPlanningException(message: String) : IllegalArgumentException(message)
@@ -128,6 +131,198 @@ object SyncEventPlanner {
         eventVersion < indexedRemoteVersion
 }
 
+/** 服务端快照条目：自游标以来被改动过的某个文件的终态（已按 revision 升序下发）。 */
+data class RemoteSnapshotEntry(
+    val fileId: String,
+    val relativePath: String,
+    val deleted: Boolean,
+    val version: Int,
+    val size: Long,
+    val sha256: String?,
+    val objectId: String?,
+    val revision: String
+)
+
+/** 本地索引行的投影：规划器不依赖 Room 实体，便于纯函数测试。 */
+data class SnapshotLocalFile(
+    val mappingId: String,
+    val relativePath: String,
+    val fileId: String?,
+    val remoteVersion: Int?,
+    val sha256: String?
+)
+
+/** 一条待执行的本地动作；eventRevision 为触发它的快照条目修订号，失败时据此回退游标。 */
+data class SnapshotAction(
+    val event: SyncEventDto,
+    val entryRevision: String
+)
+
+/**
+ * 快照同步规划器：把「服务端终态」与「本地索引」做 diff，产出有序动作。
+ *
+ * 为什么不再逐条重放事件：重命名链（A→B→C）与原子交换（A↔B）在事件层需要按顺序
+ * 逐个移动，一旦中途失败或乱序就会互相占用目标路径。快照只给终态，改名、删除、
+ * 同名删除+新建都在服务端先消解，本地只需把「当前状态」收敛到「终态」。
+ *
+ * 输出顺序固定为：删除 → 改名 → 下载。删除先腾出路径，改名是纯本地移动（不传输），
+ * 下载统一放最后，保证同批「改名的目标路径」和「新文件占用的旧路径」都已让出。
+ */
+object RemoteSnapshotPlanner {
+    /** 快照动作不继承事件来源设备：动作已由规划器判定，本机事件启发式会误跳过合法修复。 */
+    private const val ACTION_DEVICE = ""
+
+    fun plan(
+        entries: List<RemoteSnapshotEntry>,
+        mappings: List<SyncMappingRule>,
+        localFiles: List<SnapshotLocalFile>
+    ): List<SnapshotAction> {
+        if (mappings.isEmpty()) return emptyList()
+        val byFileId = HashMap<String, SnapshotLocalFile>()
+        val byPath = HashMap<String, SnapshotLocalFile>()
+        for (file in localFiles) {
+            byPath.putIfAbsent(pathKey(file.mappingId, file.relativePath), file)
+            val fileId = file.fileId ?: continue
+            byFileId.putIfAbsent(fileId, file)
+        }
+        val inBatch = entries.mapTo(HashSet()) { it.fileId }
+        val deletes = mutableListOf<SnapshotAction>()
+        val moves = mutableListOf<SnapshotAction>()
+        val downloads = mutableListOf<SnapshotAction>()
+
+        val ordered = entries.sortedWith { left, right ->
+            DecimalContract.compareRevisions(left.revision, right.revision)
+        }
+        for (entry in ordered) {
+            if (entry.version <= 0) continue
+            val local = byFileId[entry.fileId]
+            if (entry.deleted) {
+                // 云端已删除：本地仍持有同一 fileId 的索引才需要清理，否则是空操作。
+                if (local != null) deletes += deleteAction(entry, local.relativePath)
+                continue
+            }
+            if (entry.objectId.isNullOrBlank() || entry.sha256.isNullOrBlank()) continue
+            val plan = RemoteDownloadPlanner.plan(entry.relativePath, mappings) ?: continue
+            if (local == null) {
+                downloads += downloadAction(entry, plan.localRelativePath)
+                continue
+            }
+            val samePath = local.mappingId == plan.mappingId &&
+                local.relativePath == plan.localRelativePath
+            if (samePath) {
+                if (!isAtEntryVersion(local, entry)) {
+                    downloads += updateAction(entry, plan.localRelativePath)
+                }
+                continue
+            }
+            // 路径变了：目标空闲时做纯本地移动，省掉一次全量传输。
+            val occupant = byPath[pathKey(plan.mappingId, plan.localRelativePath)]
+            val targetFree = occupant == null || occupant.fileId == entry.fileId
+            if (!targetFree && occupant?.fileId != null && occupant.fileId in inBatch) {
+                // 目标被同批文件占用（互换、重命名链）：对方会先让出路径，
+                // 这里退化为「删除本地旧副本 + 重新下载终态」，避免互相顶死。
+                deletes += deleteAction(entry, local.relativePath)
+                downloads += downloadAction(entry, plan.localRelativePath)
+                continue
+            }
+            moves += moveAction(entry, local.relativePath, plan.localRelativePath)
+            if (targetFree && !isAtEntryVersion(local, entry)) {
+                downloads += updateAction(entry, plan.localRelativePath)
+            }
+        }
+        return deletes + moves + downloads
+    }
+
+    /** 本地索引与快照条目是否已经一致（内容优先，缺 sha 时退化为比较版本号）。 */
+    private fun isAtEntryVersion(local: SnapshotLocalFile, entry: RemoteSnapshotEntry): Boolean {
+        val localSha = local.sha256
+        val remoteSha = entry.sha256
+        if (!localSha.isNullOrBlank() && !remoteSha.isNullOrBlank()) {
+            return localSha.equals(remoteSha, ignoreCase = true)
+        }
+        return local.remoteVersion != null && local.remoteVersion == entry.version
+    }
+
+    private fun pathKey(mappingId: String, relativePath: String) = "$mappingId\n$relativePath"
+
+    /**
+     * 合成事件的 revision 必须带上快照条目自身的服务端 revision。
+     * 不能只用 fileId + version：改名不增加版本号，同一文件「A→B→A→B」时
+     * 版本会一直是 1，若 revision 相同就会命中上一轮已 COMPLETED 的任务而被静默跳过，
+     * 导致本地永远停在旧路径。条目 revision 在游标未推进前稳定，跨轮可复用任务。
+     */
+    private fun deleteAction(entry: RemoteSnapshotEntry, localPath: String) = SnapshotAction(
+        event = event(
+            revision = "snap:del:${entry.fileId}:${entry.revision}:$localPath",
+            type = "file_deleted",
+            payload = SyncEventPayloadDto(
+                fileId = entry.fileId,
+                relativePath = localPath,
+                fileName = localPath.substringAfterLast('/'),
+                version = entry.version,
+                baseVersion = entry.version
+            )
+        ),
+        entryRevision = entry.revision
+    )
+
+    private fun moveAction(entry: RemoteSnapshotEntry, oldPath: String, newPath: String) =
+        SnapshotAction(
+            event = event(
+                revision = "snap:mv:${entry.fileId}:${entry.revision}:$newPath",
+                type = "file_renamed",
+                payload = SyncEventPayloadDto(
+                    fileId = entry.fileId,
+                    oldPath = oldPath,
+                    newPath = newPath,
+                    oldFileName = oldPath.substringAfterLast('/'),
+                    newFileName = newPath.substringAfterLast('/'),
+                    version = entry.version,
+                    baseVersion = entry.version
+                )
+            ),
+            entryRevision = entry.revision
+        )
+
+    private fun updateAction(entry: RemoteSnapshotEntry, path: String) = SnapshotAction(
+        event = objectEvent("snap:up:${entry.fileId}:${entry.revision}:$path", "file_updated", entry, path),
+        entryRevision = entry.revision
+    )
+
+    private fun downloadAction(entry: RemoteSnapshotEntry, path: String) = SnapshotAction(
+        event = objectEvent("snap:dl:${entry.fileId}:${entry.revision}:$path", "file_created", entry, path),
+        entryRevision = entry.revision
+    )
+
+    private fun objectEvent(
+        revision: String,
+        type: String,
+        entry: RemoteSnapshotEntry,
+        path: String
+    ) = event(
+        revision = revision,
+        type = type,
+        payload = SyncEventPayloadDto(
+            fileId = entry.fileId,
+            relativePath = path,
+            fileName = path.substringAfterLast('/'),
+            objectId = entry.objectId,
+            size = entry.size.toString(),
+            sha256 = entry.sha256,
+            version = entry.version
+        )
+    )
+
+    private fun event(revision: String, type: String, payload: SyncEventPayloadDto) = SyncEventDto(
+        revision = revision,
+        type = type,
+        deviceId = ACTION_DEVICE,
+        createdAt = "",
+        payload = payload
+    )
+}
+
+
 enum class ExistingLocalDecision { DOWNLOAD, INDEX_ONLY, CONFLICT }
 
 object ExistingLocalPlanner {
@@ -171,6 +366,14 @@ object DecimalContract {
         val b = right.trimStart('0').ifEmpty { "0" }
         if (a.length != b.length) return a.length.compareTo(b.length)
         return a.compareTo(b)
+    }
+
+    /** revision 减一（失败条目回退游标用）；0 保持为 0。 */
+    fun previous(raw: String): String {
+        revision(raw)
+        val value = BigInteger(raw)
+        if (value.signum() == 0) return "0"
+        return value.subtract(BigInteger.ONE).toString()
     }
 
     fun requireSha256(raw: String): String {

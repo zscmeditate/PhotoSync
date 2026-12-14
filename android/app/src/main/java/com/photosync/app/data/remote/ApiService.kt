@@ -235,13 +235,12 @@ interface ApiService {
         @Body body: FileOperationRequest
     ): Response<FileOperationResponse>
 
-    @GET("api/v1/spaces/{spaceId}/changes")
-    suspend fun getChanges(
+    @GET("api/v1/spaces/{spaceId}/changes/snapshot")
+    suspend fun getSyncSnapshot(
         @Path("spaceId") spaceId: String,
         @Query("deviceId") deviceId: String,
-        @Query("sinceRevision") sinceRevision: String,
-        @Query("limit") limit: Int = 100
-    ): Response<ChangesResponse>
+        @Query("sinceRevision") sinceRevision: String
+    ): Response<SyncSnapshotResponse>
 
     @POST("api/v1/spaces/{spaceId}/ack")
     suspend fun acknowledgeChanges(

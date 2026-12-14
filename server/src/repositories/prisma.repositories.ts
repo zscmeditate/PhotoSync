@@ -1387,6 +1387,15 @@ export class PrismaSyncRepository implements SyncRepository {
     return file ? toCommittedFile(file) : null;
   }
 
+  /** 快照同步用：按 fileId 批量取行，软删除（墓碑）行也返回，客户端据 isDeleted 推导终态。 */
+  async listFilesByIds(spaceId: string, fileIds: string[]): Promise<CommittedFileRecord[]> {
+    if (fileIds.length === 0) return [];
+    const rows = await this.prisma.syncFile.findMany({
+      where: { spaceId, id: { in: fileIds } },
+    });
+    return rows.map(toCommittedFile);
+  }
+
   async findFileByPath(spaceId: string, relativePath: string): Promise<CommittedFileRecord | null> {
     const file = await this.prisma.syncFile.findFirst({
       where: { spaceId, relativePath, isDeleted: false },

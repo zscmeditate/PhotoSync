@@ -528,4 +528,186 @@ describe('Phase 3 新增文件同步 HTTP 流程', () => {
     expect(illegal.statusCode).toBe(400);
     expect(errorCode(illegal.json())).toBe('VALIDATION_ERROR');
   });
+
+  it('快照同步只返回自游标以来被改动文件的终态，删除以墓碑形式返回', async () => {
+    const first = await uploadAll('Camera/snap.jpg', Buffer.from('version-1'), 'snap-upload-1');
+    const created = await commitOperation(first.uploadId, 'snap-op-1');
+    expect(created.statusCode).toBe(201);
+    const fileId = (created.json() as { file: { fileId: string } }).file.fileId;
+
+    const second = await uploadAll('Camera/snap.jpg', Buffer.from('version-22'), 'snap-upload-2');
+    const updated = await app.inject({
+      method: 'POST',
+      url: `/api/v1/spaces/${spaceId}/operations`,
+      headers: auth,
+      payload: {
+        deviceId: deviceA.id,
+        operationId: 'snap-op-2',
+        type: 'file_updated',
+        uploadId: second.uploadId,
+        fileId,
+        baseVersion: 1,
+      },
+    });
+    expect(updated.statusCode).toBe(201);
+
+    const other = await uploadAll('Camera/other.jpg', Buffer.from('other'), 'snap-upload-3');
+    expect((await commitOperation(other.uploadId, 'snap-op-3')).statusCode).toBe(201);
+
+    const whole = await app.inject({
+      method: 'GET',
+      url: `/api/v1/spaces/${spaceId}/changes/snapshot?deviceId=${deviceB.id}&sinceRevision=0`,
+      headers: auth,
+    });
+    expect(whole.statusCode).toBe(200);
+    const wholeBody = whole.json() as {
+      asOfRevision: string;
+      serverRevision: string;
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(wholeBody.asOfRevision).toBe('3');
+    expect(wholeBody.serverRevision).toBe('3');
+    // 同一文件被创建后又修改：只返回一条终态，且带最后一次改动的 revision
+    expect(wholeBody.entries).toEqual([
+      expect.objectContaining({
+        fileId,
+        relativePath: 'Camera/snap.jpg',
+        deleted: false,
+        version: 2,
+        size: '10',
+        sha256: sha256(Buffer.from('version-22')),
+        objectId: second.objectId,
+        revision: '2',
+        lastModifiedByDeviceId: deviceA.id,
+      }),
+      expect.objectContaining({ relativePath: 'Camera/other.jpg', version: 1, revision: '3' }),
+    ]);
+
+    const incremental = await app.inject({
+      method: 'GET',
+      url: `/api/v1/spaces/${spaceId}/changes/snapshot?deviceId=${deviceB.id}&sinceRevision=3`,
+      headers: auth,
+    });
+    expect(incremental.json()).toEqual({ asOfRevision: '3', serverRevision: '3', entries: [] });
+
+    const deleted = await app.inject({
+      method: 'POST',
+      url: `/api/v1/spaces/${spaceId}/operations`,
+      headers: auth,
+      payload: {
+        deviceId: deviceA.id,
+        operationId: 'snap-op-4',
+        type: 'file_deleted',
+        fileId,
+        baseVersion: 2,
+      },
+    });
+    expect(deleted.statusCode).toBe(201);
+    const afterDelete = await app.inject({
+      method: 'GET',
+      url: `/api/v1/spaces/${spaceId}/changes/snapshot?deviceId=${deviceB.id}&sinceRevision=3`,
+      headers: auth,
+    });
+    expect((afterDelete.json() as { entries: unknown[] }).entries).toEqual([
+      {
+        fileId,
+        relativePath: 'Camera/snap.jpg',
+        deleted: true,
+        version: 2,
+        size: '0',
+        sha256: '',
+        objectId: null,
+        revision: '4',
+        lastModifiedByDeviceId: deviceA.id,
+      },
+    ]);
+  });
+
+  it('重命名链在快照里合并为一条终态，删除后只剩最终路径的墓碑', async () => {
+    const content = Buffer.from('rename-chain');
+    const upload = await uploadAll('Camera/chain-1.jpg', content, 'chain-upload-1');
+    const created = await commitOperation(upload.uploadId, 'chain-op-1');
+    expect(created.statusCode).toBe(201);
+    const fileId = (created.json() as { file: { fileId: string } }).file.fileId;
+
+    // A→B→C 连续改名：每次改名都不增加文件版本，只推进空间 revision。
+    const hops = [
+      ['Camera/chain-1.jpg', 'Camera/chain-2.jpg', 'chain-op-2'],
+      ['Camera/chain-2.jpg', 'Camera/chain-3.jpg', 'chain-op-3'],
+    ];
+    for (const [from, to, operationId] of hops) {
+      const renamed = await app.inject({
+        method: 'POST',
+        url: `/api/v1/spaces/${spaceId}/operations`,
+        headers: auth,
+        payload: {
+          deviceId: deviceA.id,
+          operationId,
+          type: 'file_renamed',
+          fileId,
+          baseVersion: 1,
+          newRelativePath: to,
+        },
+      });
+      expect(renamed.statusCode).toBe(201);
+      const payload = (renamed.json() as { event: { payload: Record<string, unknown> } }).event.payload;
+      expect(payload).toMatchObject({ fileId, oldPath: from, newPath: to });
+    }
+
+    const chained = await app.inject({
+      method: 'GET',
+      url: `/api/v1/spaces/${spaceId}/changes/snapshot?deviceId=${deviceB.id}&sinceRevision=0`,
+      headers: auth,
+    });
+    expect(chained.statusCode).toBe(200);
+    const chainedBody = chained.json() as { asOfRevision: string; entries: Array<Record<string, unknown>> };
+    expect(chainedBody.asOfRevision).toBe('3');
+    // 三次改动只落一条终态：路径是链尾，revision 是最后一次改动
+    expect(chainedBody.entries).toEqual([
+      {
+        fileId,
+        relativePath: 'Camera/chain-3.jpg',
+        deleted: false,
+        version: 1,
+        size: String(content.byteLength),
+        sha256: sha256(content),
+        objectId: upload.objectId,
+        revision: '3',
+        lastModifiedByDeviceId: deviceA.id,
+      },
+    ]);
+
+    // 改名后再删除：墓碑沿用链尾路径（客户端按 fileId 匹配本地索引，路径仅用于展示）
+    const removed = await app.inject({
+      method: 'POST',
+      url: `/api/v1/spaces/${spaceId}/operations`,
+      headers: auth,
+      payload: {
+        deviceId: deviceA.id,
+        operationId: 'chain-op-4',
+        type: 'file_deleted',
+        fileId,
+        baseVersion: 1,
+      },
+    });
+    expect(removed.statusCode).toBe(201);
+    const afterChainDelete = await app.inject({
+      method: 'GET',
+      url: `/api/v1/spaces/${spaceId}/changes/snapshot?deviceId=${deviceB.id}&sinceRevision=3`,
+      headers: auth,
+    });
+    expect((afterChainDelete.json() as { entries: unknown[] }).entries).toEqual([
+      {
+        fileId,
+        relativePath: 'Camera/chain-3.jpg',
+        deleted: true,
+        version: 1,
+        size: '0',
+        sha256: '',
+        objectId: null,
+        revision: '4',
+        lastModifiedByDeviceId: deviceA.id,
+      },
+    ]);
+  });
 });

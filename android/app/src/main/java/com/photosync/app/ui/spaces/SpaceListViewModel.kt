@@ -128,11 +128,18 @@ class SpaceListViewModel(
         it.spaceId == spaceId && (it.status == MappingStatus.ERROR || it.status == MappingStatus.ACCESS_REVOKED)
     }
 
-    /** 立即同步所有空间：由 UI 层传入 SyncScheduler.enqueue 作为 lambda，ViewModel 不依赖 Context。 */
+    /** 立即同步已启用的空间：由 UI 层传入 SyncScheduler.enqueue 作为 lambda，ViewModel 不依赖 Context。 */
     fun syncAll(scheduler: () -> Unit) {
         viewModelScope.launch {
             scheduler()
-            _messages.emit("已排队同步所有空间")
+            val enabled = spaces.value.count { it.syncEnabled }
+            _messages.emit(
+                if (enabled == 0) {
+                    "没有启用同步的空间，请在空间详情的「本地目录」开启"
+                } else {
+                    "已排队同步 $enabled 个已启用的空间"
+                }
+            )
         }
     }
 }

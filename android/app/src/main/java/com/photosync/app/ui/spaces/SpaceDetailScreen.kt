@@ -53,6 +53,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -144,6 +145,7 @@ fun SpaceDetailScreen(
     val membershipChanging by viewModel.membershipChanging.collectAsStateWithLifecycle()
     val pendingDeletionCount by viewModel.pendingDeletionCount.collectAsStateWithLifecycle()
     val resolvingBulkDelete by viewModel.resolvingBulkDelete.collectAsStateWithLifecycle()
+    val syncEnabled by viewModel.syncEnabled.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var changeTarget by remember { mutableStateOf<LocalFolderMapping?>(null) }
     var showStorage by rememberSaveable { mutableStateOf(false) }
@@ -288,15 +290,21 @@ fun SpaceDetailScreen(
                                     PrimaryButton(
                                         text = when {
                                             // 按钮只给简洁状态，具体阶段（扫描/上传/下载/应用云端变更）不体现在文案里
+                                            !syncEnabled -> "同步已停用"
                                             busy || syncStats.runningTasks > 0 -> "正在同步…"
                                             else -> "立即同步"
                                         },
                                         onClick = viewModel::syncNow,
-                                        enabled = !busy && syncStats.runningTasks == 0,
+                                        enabled = syncEnabled && !busy && syncStats.runningTasks == 0,
                                         leadingIcon = Icons.Filled.Sync
                                     )
                                     Text(
-                                        text = "最近扫描：${formatIsoTime(latestScan)}",
+                                        text = if (syncEnabled) {
+                                            "最近扫描：${formatIsoTime(latestScan)}"
+                                        } else {
+                                            // 默认关闭：升级后必须由用户显式开启，避免后台同步误动其他空间
+                                            "在下方「本地目录」右上角打开开关后，该空间才会参与同步"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = OnSurfaceMuted,
                                         textAlign = TextAlign.Center,
@@ -362,7 +370,7 @@ fun SpaceDetailScreen(
                                 label = "回收站",
                                 icon = Icons.Filled.Delete,
                                 tint = PrimaryBlue,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(0.9f),
                                 onClick = { onOpenTrash(spaceId) }
                             )
                             StatTile(
@@ -371,7 +379,8 @@ fun SpaceDetailScreen(
                                 label = "云端目录",
                                 icon = Icons.Filled.Cloud,
                                 tint = PrimaryBlue,
-                                modifier = Modifier.weight(1f),
+                                // 文件数可能达到三四位并附带占用大小，比其他两张卡稍宽，避免数字被省略
+                                modifier = Modifier.weight(1.2f),
                                 onClick = {
                                     showStorage = true
                                     viewModel.loadStorageStats()
@@ -382,7 +391,7 @@ fun SpaceDetailScreen(
                                 label = "同步日志",
                                 icon = Icons.Filled.History,
                                 tint = PrimaryBlue,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(0.9f),
                                 onClick = { onOpenActivityLog(spaceId) }
                             )
                         }
@@ -441,6 +450,8 @@ fun SpaceDetailScreen(
                                     mapping = mapping,
                                     fileCount = counts?.fileCount ?: 0,
                                     totalSize = counts?.totalSize ?: 0L,
+                                    syncEnabled = syncEnabled,
+                                    onToggleSync = viewModel::setSyncEnabled,
                                     onOpenFiles = { onOpenMapping(mapping.id) },
                                     onChangeDirectory = {
                                         changeTarget = mapping
@@ -811,6 +822,8 @@ private fun FolderMappingCard(
     mapping: LocalFolderMapping,
     fileCount: Int,
     totalSize: Long,
+    syncEnabled: Boolean,
+    onToggleSync: (Boolean) -> Unit,
     onOpenFiles: () -> Unit,
     onChangeDirectory: () -> Unit
 ) {
@@ -832,7 +845,8 @@ private fun FolderMappingCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                MappingStatusChip(mapping.status)
+                // 空间级同步开关：关闭时该空间不参与自动/全局同步，只有显式手动操作才会动到它。
+                Switch(checked = syncEnabled, onCheckedChange = onToggleSync)
             }
             Text(
                 text = "空间根目录 · $fileCount 个文件 · ${formatFileSize(totalSize)} · ${if (mapping.onlyMedia) "仅照片和视频" else "全部文件"}",
@@ -848,9 +862,10 @@ private fun FolderMappingCard(
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                MappingStatusChip(mapping.status)
+                Spacer(Modifier.weight(1f))
                 TextButton(onClick = onChangeDirectory) { Text("更改目录") }
             }
         }

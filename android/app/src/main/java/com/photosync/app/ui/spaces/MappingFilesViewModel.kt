@@ -14,7 +14,6 @@ import com.photosync.app.data.sync.FileFailureInfo
 import com.photosync.app.data.sync.LocalRebuildProgress
 import com.photosync.app.data.sync.LocalRebuildStage
 import com.photosync.app.data.sync.SyncEngine
-import com.photosync.app.data.sync.SyncScheduler
 import com.photosync.app.ui.util.ErrorMessages
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -106,9 +105,8 @@ class MappingFilesViewModel(
             _conflictResolvingId.value = null
             when (result) {
                 is ApiResult.Success -> {
-                    _messages.emit("冲突已解决：${conflict.fileName}")
+                    _messages.emit("冲突已解决：${conflict.fileName}，请点击「立即同步」应用变更")
                     _conflicts.value = _conflicts.value - conflict.fileId
-                    SyncScheduler.enqueue(app, force = true, spaceId = mapping.value?.spaceId)
                 }
                 is ApiResult.Failure -> _messages.emit(ErrorMessages.of(result))
             }
@@ -175,8 +173,8 @@ class MappingFilesViewModel(
             _messages.emit(
                 if (error == null) {
                     when (action) {
-                        FileResolveAction.KEEP_LOCAL -> "已保留本地版本，正在覆盖云端"
-                        FileResolveAction.KEEP_CLOUD -> "已保留云端版本，将重新下载"
+                        FileResolveAction.KEEP_LOCAL -> "已保留本地版本，请点击「立即同步」覆盖云端"
+                        FileResolveAction.KEEP_CLOUD -> "已保留云端版本，请点击「立即同步」重新下载"
                         FileResolveAction.DELETE_BOTH -> "已删除本地与云端文件"
                     }
                 } else {
@@ -185,7 +183,6 @@ class MappingFilesViewModel(
             )
             if (error == null) {
                 _failureDetail.value = null
-                SyncScheduler.enqueue(app, force = true, spaceId = mapping.value?.spaceId)
             }
         }
     }

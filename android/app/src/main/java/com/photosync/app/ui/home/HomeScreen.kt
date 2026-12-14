@@ -156,6 +156,12 @@ fun HomeScreen(navController: NavHostController, onLoggedOut: () -> Unit) {
         }
     }
 
+    // 退出登录会取消后台同步任务，重新登录后回到首页时补排一次周期任务，
+    // 否则要等进程重启才会恢复「按间隔自动同步」（开关关闭时 reschedule 内部会直接取消）。
+    LaunchedEffect(Unit) {
+        SyncScheduler.reschedule(app)
+    }
+
     // 从子页面（SpaceDetail / AddMapping 等）pop 返回 Home 时，立即强制刷新一次空间列表，
     // 以便看到刚申请/审批/绑定后的最新状态。
     DisposableEffect(navController, tab) {
@@ -242,7 +248,8 @@ fun HomeScreen(navController: NavHostController, onLoggedOut: () -> Unit) {
             when (tab) {
                 HomeTab.OVERVIEW -> HomeOverviewTab(
                     viewModel = spaceViewModel,
-                    onOpenActivity = { navController.navigate(Screen.ActivityLog(null).route) }
+                    onOpenActivity = { navController.navigate(Screen.ActivityLog(null).route) },
+                    onOpenSpace = { navController.navigate(Screen.SpaceDetail(it).route) }
                 )
                 HomeTab.FILES -> SpaceListScreen(
                     viewModel = spaceViewModel,
@@ -286,7 +293,8 @@ private const val SYNCED_ICON_DURATION_MS = 1000L
 @Composable
 private fun HomeOverviewTab(
     viewModel: SpaceListViewModel,
-    onOpenActivity: () -> Unit
+    onOpenActivity: () -> Unit,
+    onOpenSpace: (String) -> Unit
 ) {
     val spaces by viewModel.spaces.collectAsStateWithLifecycle()
     val mappings by viewModel.mappings.collectAsStateWithLifecycle()
@@ -611,7 +619,8 @@ private fun HomeOverviewTab(
                 todayTasks.forEach { task ->
                     ActivityRow(
                         task = task,
-                        spaceName = spaces.firstOrNull { it.id == task.spaceId }?.name
+                        spaceName = spaces.firstOrNull { it.id == task.spaceId }?.name,
+                        onClick = { onOpenSpace(task.spaceId) }
                     )
                 }
             }

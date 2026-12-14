@@ -371,12 +371,29 @@ data class FileOperationResponse(
     val duplicate: Boolean = false
 )
 
+/**
+ * 快照同步条目：自游标以来被改动过的某个文件的终态。
+ * 同一文件在一批事件里被多次改动（含改名、删除后恢复）只出现一次，
+ * 因此重命名链、同名删除+新建、原子交换都由服务端消解后再下发。
+ */
 @Serializable
-data class ChangesResponse(
-    val events: List<SyncEventDto> = emptyList(),
-    val nextRevision: String,
-    val hasMore: Boolean,
-    val serverRevision: String
+data class SyncSnapshotEntryDto(
+    val fileId: String,
+    val relativePath: String,
+    val deleted: Boolean = false,
+    val version: Int = 0,
+    val size: String? = null,
+    val sha256: String? = null,
+    val objectId: String? = null,
+    val revision: String,
+    val lastModifiedByDeviceId: String? = null
+)
+
+@Serializable
+data class SyncSnapshotResponse(
+    val asOfRevision: String,
+    val serverRevision: String,
+    val entries: List<SyncSnapshotEntryDto> = emptyList()
 )
 
 @Serializable

@@ -1180,6 +1180,12 @@ export class FakeSyncRepository implements SyncRepository {
     return file && !file.isDeleted ? file : null;
   }
 
+  async listFilesByIds(spaceId: string, fileIds: string[]): Promise<CommittedFileRecord[]> {
+    return fileIds
+      .map((fileId) => this.spaces.files.get(fileId))
+      .filter((file): file is CommittedFileRecord => !!file && file.spaceId === spaceId);
+  }
+
   async findFileByPath(spaceId: string, relativePath: string): Promise<CommittedFileRecord | null> {
     return (
       [...this.spaces.files.values()].find(
