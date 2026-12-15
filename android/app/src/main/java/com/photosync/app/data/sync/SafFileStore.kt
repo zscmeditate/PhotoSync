@@ -153,13 +153,11 @@ class SafFileStore(private val context: Context) {
     }
 
     /**
-     * 删除本地文件：先把内容复制成同目录下的点开头隐藏副本
-     * `.photosync-deleted-<毫秒时间戳>-<原名>`，再让系统彻底删除原文件。
+     * 删除本地文件：先把内容复制成同目录下的系统回收站格式副本
+     * `.trashed-<过期秒>-<原名>`，再让系统彻底删除原文件。
      *
-     * 不能只改名：只改名时系统仍认为原路径文件"应当存在"，小米云相册会把云端原件
-     * 重新下载回来；而 `.trashed-` 前缀属于系统回收站协议，会触发相册的回收站补偿，
-     * 同样会被恢复。这里保留一份点前缀隐藏副本供找回，同时对原文件执行真正的删除，
-     * 系统据此把删除同步到云端。
+     * 与只改名不同：这里对原文件执行真正的删除，系统会收到删除信号并同步到云端；
+     * 副本仅用于本地找回，扫描与同步链路会跳过 `.trashed-` 前缀。
      */
     suspend fun moveToTrash(
         mapping: LocalFolderMapping,
@@ -171,7 +169,8 @@ class SafFileStore(private val context: Context) {
         val fileName = src.name ?: localRelativePath.substringAfterLast('/')
         val parent = runCatching { src.parentFile }.getOrNull()
             ?: throw SafFileException("无法定位本地目录：$localRelativePath")
-        val hiddenName = deletedNameFor(src, now, fileName)
+        val expirySeconds = now / 1000 + TRASH_RETENTION_SECONDS
+        val hiddenName = trashedNameFor(src, expirySeconds, fileName)
         val copy = try {
             copyStream(src, parent, hiddenName).first
         } catch (e: Exception) {
@@ -194,13 +193,13 @@ class SafFileStore(private val context: Context) {
         true
     }
 
-    /** 生成不与同级已有条目冲突的 `.photosync-deleted-<毫秒时间戳>-<原名>`，重复删除时追加序号。 */
-    private fun deletedNameFor(src: DocumentFile, now: Long, fileName: String): String {
+    /** 生成不与同级已有条目冲突的 `.trashed-<过期秒>-<原名>`，重复删除时追加序号。 */
+    private fun trashedNameFor(src: DocumentFile, expirySeconds: Long, fileName: String): String {
         val parent = runCatching { src.parentFile }.getOrNull()
-        var candidate = "$DELETED_NAME_PREFIX$now-$fileName"
+        var candidate = "$TRASH_NAME_PREFIX$expirySeconds-$fileName"
         var suffix = 2
         while (parent?.findFile(candidate) != null) {
-            candidate = "$DELETED_NAME_PREFIX$now-$suffix-$fileName"
+            candidate = "$TRASH_NAME_PREFIX$expirySeconds-$suffix-$fileName"
             suffix += 1
         }
         return candidate
@@ -990,8 +989,11 @@ class SafFileStore(private val context: Context) {
         /** 下载进度上报步长：每写入 256KB 更新一次任务进度 */
         const val PROGRESS_REPORT_STEP = 256L * 1024L
 
-        /** 本地删除文件名前缀：`.photosync-deleted-<毫秒时间戳>-<原名>`，点开头由媒体扫描器忽略 */
-        const val DELETED_NAME_PREFIX = ".photosync-deleted-"
+        /** 系统回收站格式文件名前缀：`.trashed-<过期秒>-<原名>` */
+        const val TRASH_NAME_PREFIX = ".trashed-"
+
+        /** 回收站保留期 30 天，仅用于生成前缀中的过期时间（实际清理交给系统或用户） */
+        const val TRASH_RETENTION_SECONDS = 30L * 24L * 60L * 60L
     }
 }
 

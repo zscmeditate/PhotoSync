@@ -53,7 +53,8 @@ object MediaFileFilter {
 
     /**
      * 已删除条目：系统回收站的 `.trashed-*`（MediaStore 删除会产生），
-     * 以及本应用软删除产生的 `.photosync-deleted-*`。两者都不参与同步。
+     * 本应用软删除副本同样使用该前缀；另兼容旧版本的 `.photosync-deleted-*`。
+     * 这些条目都不参与同步。
      */
     fun isSystemTrashed(name: String): Boolean {
         val trimmed = name.trim()
