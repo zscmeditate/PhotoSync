@@ -21,8 +21,15 @@ data class DownloadPathPlan(
 )
 
 object MediaFileFilter {
-    /** 重新入库时为原文件改名生成的同目录副本前缀：内容与原文件一致，不能被当作新增内容同步。 */
+    /** 旧版重新入库为原文件改名生成的副本前缀：仅为兼容清理保留，内容与原文件一致，不能当作新增内容同步。 */
     const val REINDEX_PREFIX = "photosync-reindex-"
+
+    /** 重新入库的临时文件前缀：点开头，系统媒体库不会收录，相册与文件管理器默认隐藏。 */
+    const val REINDEX_HIDDEN_PREFIX = ".photosync-reindex-"
+
+    /** 重新入库临时副本（新旧两种前缀）；扫描时既不能同步，也不应计入本地文件列表。 */
+    fun isReindexTemp(name: String): Boolean =
+        name.startsWith(REINDEX_PREFIX) || name.startsWith(REINDEX_HIDDEN_PREFIX)
 
     private val videoExtensions = setOf(
         "mp4", "mov", "mkv", "avi", "webm", "3gp", "mpeg", "mpg", "m4v"
@@ -45,11 +52,14 @@ object MediaFileFilter {
         name.startsWith(".photosync-") && name.endsWith(".tmp")
 
     /**
-     * Android 系统回收站条目：MediaStore 删除会把文件改名成 .trashed-<随机>-<时间戳>…，
-     * 属于"系统已删除"的文件，不参与同步。
+     * 已删除条目：系统回收站的 `.trashed-*`（MediaStore 删除会产生），
+     * 以及本应用软删除产生的 `.photosync-deleted-*`。两者都不参与同步。
      */
-    fun isSystemTrashed(name: String): Boolean =
-        name.trim().startsWith(".trashed-", ignoreCase = true)
+    fun isSystemTrashed(name: String): Boolean {
+        val trimmed = name.trim()
+        return trimmed.startsWith(".trashed-", ignoreCase = true) ||
+            trimmed.startsWith(".photosync-deleted-", ignoreCase = true)
+    }
 
     /** 系统回收站目录（不同 ROM 大小写不一），整个目录跳过；`.photosync-trash` 为旧版本遗留的恢复区。 */
     fun isSystemTrashDir(name: String): Boolean =

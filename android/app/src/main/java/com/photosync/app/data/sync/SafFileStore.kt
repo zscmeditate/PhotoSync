@@ -7,15 +7,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import com.photosync.app.data.local.LocalFileIndex
 import com.photosync.app.data.local.LocalFolderMapping
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
@@ -25,8 +26,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.Locale
 import kotlin.coroutines.coroutineContext
-import kotlin.coroutines.resume
 import kotlin.math.min
 
 class SafFileException(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -152,11 +153,13 @@ class SafFileStore(private val context: Context) {
     }
 
     /**
-     * 删除本地文件时不物理删除，而是像 Android 系统回收站一样，在原目录把文件改名为
-     * `.trashed-<过期秒>-<原名>`：真正的清理交给系统或用户手动完成。
+     * 删除本地文件：先把内容复制成同目录下的点开头隐藏副本
+     * `.photosync-deleted-<毫秒时间戳>-<原名>`，再让系统彻底删除原文件。
      *
-     * 扫描与同步链路会跳过 `.trashed-*` 条目，改名后既不会被重新上传，也不会被再次同步；
-     * 本地目录页的「清理回收站文件」入口可让用户确认后彻底删除。
+     * 不能只改名：只改名时系统仍认为原路径文件"应当存在"，小米云相册会把云端原件
+     * 重新下载回来；而 `.trashed-` 前缀属于系统回收站协议，会触发相册的回收站补偿，
+     * 同样会被恢复。这里保留一份点前缀隐藏副本供找回，同时对原文件执行真正的删除，
+     * 系统据此把删除同步到云端。
      */
     suspend fun moveToTrash(
         mapping: LocalFolderMapping,
@@ -166,26 +169,38 @@ class SafFileStore(private val context: Context) {
         val src = findTarget(mapping, localRelativePath) ?: return@withContext false
         if (!src.isFile) return@withContext false
         val fileName = src.name ?: localRelativePath.substringAfterLast('/')
-        val expirySeconds = now / 1000 + TRASH_RETENTION_SECONDS
-        val trashedName = trashedNameFor(src, expirySeconds, fileName)
-        val renamed = try {
-            src.renameTo(trashedName)
-        } catch (e: SecurityException) {
-            throw FolderAccessException("移入系统回收站时授权失效：$localRelativePath")
+        val parent = runCatching { src.parentFile }.getOrNull()
+            ?: throw SafFileException("无法定位本地目录：$localRelativePath")
+        val hiddenName = deletedNameFor(src, now, fileName)
+        val copy = try {
+            copyStream(src, parent, hiddenName).first
         } catch (e: Exception) {
-            throw SafFileException("无法把本地文件移入系统回收站：$localRelativePath", e)
+            throw SafFileException("无法创建本地删除副本：$localRelativePath", e)
         }
-        if (!renamed) throw SafFileException("无法把本地文件移入系统回收站：$localRelativePath")
+        val sourceMtime = runCatching { src.lastModified() }.getOrDefault(0L)
+        if (sourceMtime > 0) setFilesystemLastModified(copy, sourceMtime)
+        val sourcePath = physicalFile(src)?.absolutePath
+        val deleted = runCatching {
+            DocumentsContract.deleteDocument(context.contentResolver, src.uri)
+        }.getOrDefault(false)
+        if (!deleted && runCatching { src.exists() }.getOrDefault(true)) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, copy.uri) }
+            throw SafFileException("无法删除本地原文件：$localRelativePath")
+        }
+        // 原路径已不存在，显式通知媒体库移除记录，避免相册以为文件仍应在本地而触发云端恢复。
+        sourcePath?.let { path ->
+            runCatching { MediaScannerConnection.scanFile(context, arrayOf(path), null, null) }
+        }
         true
     }
 
-    /** 生成不与同级已有条目冲突的 `.trashed-<过期秒>-<原名>`，重复删除时追加序号。 */
-    private fun trashedNameFor(src: DocumentFile, expirySeconds: Long, fileName: String): String {
+    /** 生成不与同级已有条目冲突的 `.photosync-deleted-<毫秒时间戳>-<原名>`，重复删除时追加序号。 */
+    private fun deletedNameFor(src: DocumentFile, now: Long, fileName: String): String {
         val parent = runCatching { src.parentFile }.getOrNull()
-        var candidate = "$TRASH_NAME_PREFIX$expirySeconds-$fileName"
+        var candidate = "$DELETED_NAME_PREFIX$now-$fileName"
         var suffix = 2
         while (parent?.findFile(candidate) != null) {
-            candidate = "$TRASH_NAME_PREFIX$expirySeconds-$suffix-$fileName"
+            candidate = "$DELETED_NAME_PREFIX$now-$suffix-$fileName"
             suffix += 1
         }
         return candidate
@@ -224,11 +239,15 @@ class SafFileStore(private val context: Context) {
     /**
      * 让系统媒体库重新收录该文件，把「添加时间」更新为本次入库时刻。
      *
-     * 原文件先改名为同目录副本，再把内容复制回原文件名并逐字节校验；副本入库后删除旧副本。
-     * 文件内容、文件名与 SHA-256 都保持不变，改变的只有媒体库记录与文件修改时间。
+     * 直接「复制→删除→改名」会让相册与文件管理器连续收到改名、新建、入库、删除四类动作，
+     * 出现重复照片、半成品文件和残留临时名的抖动。因此改为：
+     * 1) 先用 MediaStore 以点前缀隐藏文件名插入 IS_PENDING 行，把校验过的内容直接写进待发布行，
+     *    此时外部（相册、MTP、云备份）完全看不到这个文件；
+     * 2) 删除原文件，把待发布行改回原名并发布：外部只感知到一次删除 + 一次新增，没有重名与半成品；
+     * 3) 目录不在媒体库允许写入的范围（例如 Download 等非媒体目录、跨卷不支持）时，
+     *    回退为「隐藏临时副本 → 删除原文件 → 改名/复制回原名」，不再对外暴露临时文件名。
      *
-     * 依赖 Android 11+ 的 MediaProvider FUSE 行为：SAF 重命名/删除会同步维护媒体库记录，
-     * 未入库的文件不允许重命名，因此「先确认原文件已入库、成功后删除旧副本」的顺序不能调整。
+     * 文件内容、文件名与 SHA-256 都保持不变，变化的只有媒体库记录与文件修改时间。
      */
     suspend fun reindexWithVerifiedCopy(
         mapping: LocalFolderMapping,
@@ -249,48 +268,280 @@ class SafFileStore(private val context: Context) {
             findTarget(mapping, parentPath)?.takeIf { it.isDirectory }
                 ?: throw SafFileException("待重新入库文件的父目录不存在：$parentPath")
         }
+        val tempName = MediaFileFilter.REINDEX_HIDDEN_PREFIX + fileName
+        deleteReindexTemp(parent, tempName)
 
-        // 未入库的文件不允许重命名，先确保原文件已有媒体库记录。
-        if (scanMediaStore(src) == null) {
-            throw SafFileException("系统媒体库未收录该文件：$localRelativePath")
+        val viaMediaStore = reindexViaMediaStore(
+            mapping = mapping,
+            localRelativePath = localRelativePath,
+            parent = parent,
+            src = src,
+            fileName = fileName,
+            tempName = tempName,
+            expectedSize = expectedSize,
+            expectedSha256 = expectedSha256
+        )
+        val rebuilt = viaMediaStore ?: run {
+            // MediaStore 路径不可用或失败：内容可能已被恢复到原名，重新定位后再走文件级重建。
+            val source = findTarget(mapping, localRelativePath)
+                ?: throw SafFileException("重新入库失败且原文件已不存在：$localRelativePath")
+            reindexByFileCopy(
+                mapping = mapping,
+                localRelativePath = localRelativePath,
+                parent = parent,
+                src = source,
+                fileName = fileName,
+                tempName = tempName,
+                expectedSize = expectedSize,
+                expectedSha256 = expectedSha256
+            )
         }
-        val tempName = MediaFileFilter.REINDEX_PREFIX + fileName
-        parent.visibleChild(tempName, tempName)?.let { stale ->
-            if (!stale.delete()) throw SafFileException("无法清理上次中断留下的入库副本：$tempName")
-        }
-        if (!src.renameTo(tempName)) {
-            throw SafFileException("重命名原文件失败：$localRelativePath")
-        }
+        setFilesystemLastModified(rebuilt.document, normalizedAt)
+        rebuilt
+    }
+
+    /**
+     * 通过 MediaStore 待发布行完成重新入库：写入校验通过的内容后删除原文件，再把行改回原名发布。
+     * 返回 null 表示当前目录不支持该路径，调用方应回退到文件级重建；返回前不会留下半成品文件。
+     */
+    private suspend fun reindexViaMediaStore(
+        mapping: LocalFolderMapping,
+        localRelativePath: String,
+        parent: DocumentFile,
+        src: DocumentFile,
+        fileName: String,
+        tempName: String,
+        expectedSize: Long,
+        expectedSha256: String?
+    ): ReindexedLocalFile? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val target = mediaStoreTarget(src, fileName) ?: return null
+        val pendingUri = runCatching {
+            context.contentResolver.insert(
+                target.collectionUri,
+                ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, tempName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, target.mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, target.relativePath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            )
+        }.getOrNull() ?: return null
+
+        var sourceRemoved = false
+        var published = false
         try {
-            val (copy, copiedDigest) = copyStream(src, parent, fileName)
-            try {
-                if (digest(copy) != copiedDigest) {
-                    throw ContentVerificationException("副本内容校验失败：$localRelativePath")
-                }
-                if (copiedDigest.size != expectedSize ||
-                    (!expectedSha256.isNullOrBlank() &&
-                        !copiedDigest.sha256.equals(expectedSha256, ignoreCase = true))
-                ) {
-                    throw ContentVerificationException("文件在扫描后发生变化：$localRelativePath")
-                }
-                setFilesystemLastModified(copy, normalizedAt)
-                // 复制件入库：新的媒体库记录会把添加时间记为当前时刻。
-                if (scanMediaStore(copy) == null) {
-                    throw SafFileException("系统媒体库未能收录复制件：$localRelativePath")
-                }
-                // 旧副本入库后删除，旧记录随之消失，最终只保留原名的新记录。
-                if (!src.delete()) throw SafFileException("删除入库前的副本失败：$tempName")
-                ReindexedLocalFile(copy, copiedDigest)
-            } catch (e: Exception) {
-                runCatching { copy.delete() }
-                throw e
-            }
+            val digest = writeVerified(src, pendingUri, expectedSize, expectedSha256)
+            if (!src.delete()) throw SafFileException("删除重新入库前的原文件失败：$fileName")
+            sourceRemoved = true
+            val renamed = runCatching {
+                context.contentResolver.update(
+                    pendingUri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, fileName) },
+                    null,
+                    null
+                )
+            }.getOrDefault(0)
+            if (renamed <= 0) throw SafFileException("无法把重新入库的文件改回原名：$fileName")
+            publishPending(pendingUri)
+            published = true
+            val document = resolvePublishedDocument(
+                mapping = mapping,
+                localRelativePath = localRelativePath,
+                parent = parent,
+                fileName = fileName
+            ) ?: DocumentFile.fromSingleUri(context, pendingUri)
+                ?: throw SafFileException("重新入库后无法读取文件：$fileName")
+            return ReindexedLocalFile(document, digest)
+        } catch (e: CancellationException) {
+            rollbackMediaStore(pendingUri, parent, tempName, fileName, sourceRemoved, published)
+            throw e
         } catch (e: Exception) {
-            // 失败时恢复原文件名；恢复失败则保留副本，由后续扫描的修复逻辑改名回去。
-            runCatching { src.renameTo(fileName) }
+            rollbackMediaStore(pendingUri, parent, tempName, fileName, sourceRemoved, published)
+            return null
+        }
+    }
+
+    /** 发布后立即读取可能拿不到最新目录列表，短暂重试，避免把媒体库 URI 写进基线。 */
+    private suspend fun resolvePublishedDocument(
+        mapping: LocalFolderMapping,
+        localRelativePath: String,
+        parent: DocumentFile,
+        fileName: String
+    ): DocumentFile? {
+        repeat(3) { attempt ->
+            findTarget(mapping, localRelativePath)?.let { return it }
+            findChild(parent, fileName)?.let { return it }
+            if (attempt < 2) delay(80)
+        }
+        return null
+    }
+
+    /**
+     * MediaStore 路径失败时的收尾：未发布的行直接删除；已写入内容且原文件已删除时先发布，
+     * 再把隐藏名改回原名，保证任何时刻都不会丢文件。返回后由调用方决定是否回退。
+     */
+    private fun rollbackMediaStore(
+        pendingUri: Uri,
+        parent: DocumentFile,
+        tempName: String,
+        fileName: String,
+        sourceRemoved: Boolean,
+        published: Boolean
+    ) {
+        if (published) return
+        if (!sourceRemoved) {
+            // 原文件仍在：待发布行只是本次操作的半成品，直接删除，不对外暴露任何中间状态。
+            runCatching { context.contentResolver.delete(pendingUri, null, null) }
+            return
+        }
+        // 原文件已删除：先让内容可见，再把隐藏名改回原名，保证任何时刻都不会丢文件。
+        runCatching { publishPending(pendingUri) }
+        findChild(parent, tempName)?.let { hidden ->
+            runCatching { hidden.renameTo(fileName) }
+        }
+    }
+
+    /** 文件级回退：隐藏临时副本先落盘校验，再替换原名，最后统一入库并写回修改时间。 */
+    private suspend fun reindexByFileCopy(
+        mapping: LocalFolderMapping,
+        localRelativePath: String,
+        parent: DocumentFile,
+        src: DocumentFile,
+        fileName: String,
+        tempName: String,
+        expectedSize: Long,
+        expectedSha256: String?
+    ): ReindexedLocalFile {
+        val (temp, copiedDigest) = copyStream(src, parent, tempName)
+        var sourceRemoved = false
+        try {
+            if (copiedDigest.size != expectedSize ||
+                (!expectedSha256.isNullOrBlank() &&
+                    !copiedDigest.sha256.equals(expectedSha256, ignoreCase = true))
+            ) {
+                throw ContentVerificationException("文件在扫描后发生变化：$fileName")
+            }
+            if (!src.delete()) throw SafFileException("删除重新入库前的原文件失败：$fileName")
+            sourceRemoved = true
+            val renamed = temp.renameTo(fileName)
+            val final = if (renamed) {
+                findTarget(mapping, localRelativePath)
+                    ?: findChild(parent, fileName)
+                    ?: throw SafFileException("重新入库后无法读取文件：$fileName")
+            } else {
+                // 系统不允许改名时退回复制：内容已校验，复制件逐字节一致。
+                val (copy, copyDigest) = copyStream(temp, parent, fileName)
+                if (!copyDigest.sha256.equals(copiedDigest.sha256, ignoreCase = true)) {
+                    runCatching { copy.delete() }
+                    throw ContentVerificationException("重新入库副本校验失败：$fileName")
+                }
+                runCatching { temp.delete() }
+                copy
+            }
+            return ReindexedLocalFile(final, copiedDigest)
+        } catch (e: Exception) {
+            if (sourceRemoved) {
+                // 原文件已删除时临时副本就是唯一内容：优先改名回原名，避免丢失。
+                runCatching { temp.renameTo(fileName) }
+            } else {
+                runCatching { temp.delete() }
+            }
             throw e
         }
     }
+
+    /** 把源文件内容写入待发布的媒体库行，并按扫描基线校验大小与 SHA-256。 */
+    private fun writeVerified(
+        src: DocumentFile,
+        destUri: Uri,
+        expectedSize: Long,
+        expectedSha256: String?
+    ): LocalContentDigest {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        val output = try {
+            context.contentResolver.openOutputStream(destUri, "w")
+        } catch (e: SecurityException) {
+            throw FolderAccessException("写入重新入库文件时授权失效")
+        } catch (e: Exception) {
+            throw SafFileException("无法写入重新入库文件", e)
+        } ?: throw SafFileException("无法打开重新入库文件输出流")
+        openInput(src).use { input ->
+            output.use { stream ->
+                val buffer = ByteArray(BUFFER_SIZE)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (count > 0) {
+                        stream.write(buffer, 0, count)
+                        digest.update(buffer, 0, count)
+                        size += count
+                    }
+                }
+                stream.flush()
+            }
+        }
+        if (size != expectedSize) {
+            throw ContentVerificationException("文件在扫描后发生变化：期望 $expectedSize 字节，实际 $size 字节")
+        }
+        val sha256 = digest.hex()
+        if (!expectedSha256.isNullOrBlank() && !sha256.equals(expectedSha256, ignoreCase = true)) {
+            throw ContentVerificationException("文件在扫描后发生变化：SHA-256 不一致")
+        }
+        return LocalContentDigest(size, sha256)
+    }
+
+    /** 让媒体库记录按「本次入库时刻」生成新的添加时间：发布待发布行。 */
+    private fun publishPending(uri: Uri) {
+        context.contentResolver.update(
+            uri,
+            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+            null,
+            null
+        )
+    }
+
+    /** 重新入库的临时副本若因中断残留，先删除，避免与本次操作抢同名。 */
+    private fun deleteReindexTemp(parent: DocumentFile, tempName: String) {
+        val stale = findChild(parent, tempName) ?: return
+        runCatching { stale.delete() }
+    }
+
+    private fun findChild(parent: DocumentFile, name: String): DocumentFile? = runCatching {
+        parent.listFiles().firstOrNull { it.name == name }
+    }.getOrNull()
+
+    /** 解析 MediaStore 的写入目标；目录不属于媒体库允许的写入范围时返回 null 由调用方回退。 */
+    private fun mediaStoreTarget(document: DocumentFile, fileName: String): MediaStoreTarget? {
+        val documentId = runCatching { DocumentsContract.getDocumentId(document.uri) }.getOrNull()
+            ?: return null
+        val volume = documentId.substringBefore(':', "")
+        val relativePath = documentId.substringAfter(':', "")
+        if (volume.isBlank() || relativePath.isBlank()) return null
+        val parentPath = relativePath.substringBeforeLast('/', "")
+        if (parentPath.isBlank()) return null
+        val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            ?: if (MediaFileFilter.isVideo(fileName)) "video/mp4" else "image/jpeg"
+        val volumeName = if (volume.equals("primary", ignoreCase = true)) {
+            MediaStore.VOLUME_EXTERNAL_PRIMARY
+        } else {
+            volume
+        }
+        val collectionUri = if (mimeType.startsWith("video/")) {
+            MediaStore.Video.Media.getContentUri(volumeName)
+        } else {
+            MediaStore.Images.Media.getContentUri(volumeName)
+        }
+        return MediaStoreTarget(collectionUri, parentPath, mimeType)
+    }
+
+    private data class MediaStoreTarget(
+        val collectionUri: Uri,
+        val relativePath: String,
+        val mimeType: String
+    )
 
     /** 重新入库依赖 Android 11+ 的 FUSE 行为，且目录必须位于系统媒体库扫描范围内。 */
     fun canReindexInMediaStore(mapping: LocalFolderMapping): Boolean {
@@ -299,28 +550,15 @@ class SafFileStore(private val context: Context) {
     }
 
     /**
-     * 请求系统媒体库扫描文件，返回入库后的内容 URI。
-     * 不在媒体库扫描范围内时返回 null；扫描超时同样返回 null，由调用方按失败处理。
+     * 整批请求系统媒体库补扫已重建的文件：一次调用完成，让尺寸、拍摄时间等 EXIF 元数据与新记录对齐。
+     * 逐文件扫描会让相册连续收到大量刷新事件，因此统一放在整批结束后执行；失败不影响重建结果。
      */
-    private suspend fun scanMediaStore(document: DocumentFile): Uri? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        val file = physicalFile(document) ?: return null
-        return try {
-            withTimeoutOrNull(SCAN_TIMEOUT_MS) {
-                suspendCancellableCoroutine { continuation ->
-                    MediaScannerConnection.scanFile(
-                        context,
-                        arrayOf(file.absolutePath),
-                        null
-                    ) { _, uri ->
-                        if (continuation.isActive) continuation.resume(uri)
-                    }
-                }
-            }
-        } catch (e: SecurityException) {
-            throw FolderAccessException("请求系统重新收录文件时授权失效：${document.name.orEmpty()}")
-        } catch (e: Exception) {
-            throw SafFileException("请求系统重新收录文件失败：${document.name.orEmpty()}", e)
+    suspend fun rescanRebuiltFiles(documents: List<DocumentFile>) = withContext(Dispatchers.IO) {
+        if (documents.isEmpty()) return@withContext
+        val paths = documents.mapNotNull { physicalFile(it)?.absolutePath }
+        if (paths.isEmpty()) return@withContext
+        runCatching {
+            MediaScannerConnection.scanFile(context, paths.toTypedArray(), null, null)
         }
     }
 
@@ -752,14 +990,8 @@ class SafFileStore(private val context: Context) {
         /** 下载进度上报步长：每写入 256KB 更新一次任务进度 */
         const val PROGRESS_REPORT_STEP = 256L * 1024L
 
-        /** 等待系统媒体库扫描回调的上限；超时按未入库处理 */
-        const val SCAN_TIMEOUT_MS = 15_000L
-
-        /** 与 Android 系统回收站一致的文件名前缀：`.trashed-<过期秒>-<原名>` */
-        const val TRASH_NAME_PREFIX = ".trashed-"
-
-        /** 回收站保留期 30 天，仅用于生成前缀中的过期时间（实际清理交给系统或用户） */
-        const val TRASH_RETENTION_SECONDS = 30L * 24L * 60L * 60L
+        /** 本地删除文件名前缀：`.photosync-deleted-<毫秒时间戳>-<原名>`，点开头由媒体扫描器忽略 */
+        const val DELETED_NAME_PREFIX = ".photosync-deleted-"
     }
 }
 

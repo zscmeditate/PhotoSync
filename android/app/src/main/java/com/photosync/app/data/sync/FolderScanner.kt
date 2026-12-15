@@ -79,10 +79,12 @@ class FolderScanner(private val context: Context) {
                 var document = child
                 var name = document.name
                     ?: throw FolderScanException("目录中存在无法识别名称的项目")
-                if (name.startsWith(MediaFileFilter.REINDEX_PREFIX)) {
-                    // 上次重新入库中断后留下的原文件副本：先改回原名，避免原路径被判为已删除。
-                    // 原名仍存在时改名会失败，直接跳过副本即可。
-                    val originalName = name.removePrefix(MediaFileFilter.REINDEX_PREFIX)
+                if (MediaFileFilter.isReindexTemp(name)) {
+                    // 重新入库中断后留下的原文件副本：先改回原名，避免原路径被判为已删除。
+                    // 原名仍存在时改名会失败，直接跳过副本即可（下次重新入库会清理）。
+                    val originalName = name
+                        .removePrefix(MediaFileFilter.REINDEX_HIDDEN_PREFIX)
+                        .removePrefix(MediaFileFilter.REINDEX_PREFIX)
                     if (originalName.isEmpty() || !document.isFile ||
                         !document.renameTo(originalName)
                     ) continue

@@ -38,7 +38,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.IOException
-import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
 
 /** 一次同步运行的结果；RETRY 由 WorkManager 按退避策略再次执行。 */
@@ -312,15 +312,18 @@ class SyncEngine(
                 val filesToRebuild = scannedFiles.sortedBy { file ->
                     if (MediaFileFilter.isVideo(file.fileName)) 0 else 1
                 }
-                // 整批共用执行当天的本地 08:00，用作统一的文件修改时间；
+                // 整批共用「当前所在小时的整点」（例如 17:49 执行即 17:00），用作统一时间；
                 // 相册的「添加时间」由系统入库时刻决定，不在这里设定。
-                val normalizedAt = LocalDate.now()
-                    .atTime(8, 0)
+                val normalizedAt = LocalDateTime.now()
+                    .withMinute(0)
+                    .withSecond(0)
+                    .withNano(0)
                     .atZone(ZoneId.systemDefault())
                     .toInstant()
                     .toEpochMilli()
                 var rebuiltCount = 0
                 val failures = mutableListOf<String>()
+                val rebuiltDocuments = mutableListOf<DocumentFile>()
                 onProgress(LocalRebuildProgress(LocalRebuildStage.COPYING, total = total))
                 filesToRebuild.forEachIndexed { index, scannedFile ->
                     onProgress(
@@ -353,6 +356,7 @@ class SyncEngine(
                             )
                         )
                         rebuiltCount++
+                        rebuiltDocuments += reindexed.document
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -366,7 +370,12 @@ class SyncEngine(
                             currentFileName = scannedFile.fileName
                         )
                     )
+                    if ((index + 1) % REBUILD_SETTLE_BATCH == 0 && index + 1 < total) {
+                        delay(REBUILD_SETTLE_DELAY_MS)
+                    }
                 }
+                // 整批处理结束后统一补扫一次，避免逐文件扫描触发相册连续刷新。
+                runCatching { fileStore.rescanRebuiltFiles(rebuiltDocuments) }
                 LocalRebuildResult(total = total, rebuilt = rebuiltCount, failures = failures)
             }
         } finally {
@@ -2839,6 +2848,10 @@ class SyncEngine(
         const val PART_SIZE = 8L * 1024L * 1024L
         const val MAX_MANIFEST_FILES = 10000
         const val OBJECT_NOT_FOUND = "OBJECT_NOT_FOUND"
+
+        /** 重新入库每处理这么多文件停顿一次，给媒体库/相册等观察者留出消化时间，避免事件风暴。 */
+        const val REBUILD_SETTLE_BATCH = 20
+        const val REBUILD_SETTLE_DELAY_MS = 300L
 
         /** 同步权心跳间隔：小于服务端 SYNC_LOCK_TTL_MS（默认 90s），保证持续续期 */
 

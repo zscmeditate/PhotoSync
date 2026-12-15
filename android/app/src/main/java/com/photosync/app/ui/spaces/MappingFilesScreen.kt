@@ -317,7 +317,7 @@ fun MappingFilesScreen(
     if (showRebuildConfirm) {
         ConfirmBottomSheet(
             title = "重新入库并统一添加时间",
-            message = "请先让各设备同步到最新版本。若存在未同步文件、待执行或失败任务、待确认删除，操作会在复制前停止。操作会逐个复制本空间目录中的文件并校验内容，再让系统媒体库重新收录，使相册的「添加时间」更新为本次入库时刻，同时把文件修改时间统一为执行当天的本地 08:00。文件内容、文件名和校验值都保持不变，也不会创建同步任务。仅支持 Android 11 及以上、位于内部存储或 SD 卡的目录；操作期间禁止同步运行，请确保目录有足够的临时空间，且不要从其他应用修改这些文件。",
+            message = "请先让各设备同步到最新版本。若存在未同步文件、待执行或失败任务、待确认删除，操作会在复制前停止。操作会逐个复制本空间目录中的文件并校验内容，再让系统媒体库重新收录，使相册的「添加时间」更新为本次入库时刻，同时把文件修改时间统一为执行时的当前整点（例如 17:49 执行即 17:00）。文件内容、文件名和校验值都保持不变，不会创建同步任务，也不会触发小米云相册等第三方重新上传。处理中的文件会短暂从相册消失，随后以新的添加时间重新出现，目录中不会残留临时文件。仅支持 Android 11 及以上、位于内部存储或 SD 卡的目录；操作期间禁止同步运行，请确保目录有足够的临时空间，且不要从其他应用修改这些文件。",
             confirmText = "开始重新入库",
             onConfirm = viewModel::rebuildAllFiles,
             onDismiss = { showRebuildConfirm = false }
@@ -326,9 +326,9 @@ fun MappingFilesScreen(
 
     trashCleanupSummary?.let { summary ->
         ConfirmBottomSheet(
-            title = "清理回收站文件",
+            title = "清理已删除文件",
             message = buildString {
-                append("本目录下有 ${summary.fileCount} 个「.trashed-」前缀的文件")
+                append("本目录下有 ${summary.fileCount} 个已删除的隐藏文件（.photosync-deleted- 前缀）")
                 if (summary.totalBytes > 0) append("，共占用 ${formatFileSize(summary.totalBytes)}")
                 append("。")
                 if (summary.appTrashPresent) {
