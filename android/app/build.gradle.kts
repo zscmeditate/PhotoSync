@@ -1,3 +1,5 @@
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -11,21 +13,61 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
-// 版本号按「日期.当天第几次打包」生成，例如 20261124.001；每次打包自动递增并写回 version.properties
+// 版本号按「日期.当天第几次打包」生成，例如 20261124.001。
+// 序号只在源码内容发生变化时递增：未改代码的重复构建/安装（如只推送设备）沿用当前版本号，不消耗编号。
 val versionFile = rootProject.file("version.properties")
 val buildDay = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
 val storedVersion = Properties().apply {
     if (versionFile.exists()) versionFile.inputStream().use { load(it) }
 }
-val buildSeq = if (storedVersion.getProperty("date") == buildDay) {
-    (storedVersion.getProperty("count")?.toIntOrNull() ?: 0) + 1
-} else 1
+
+// 源码指纹：app/src 与各构建脚本的内容哈希，用于判断代码是否真的变化
+// 哈希前统一换行符（CRLF→LF），避免 git 检出导致的换行差异被误判成代码改动
+fun normalizedBytes(file: File): ByteArray {
+    val bytes = file.readBytes()
+    val out = ByteArrayOutputStream(bytes.size)
+    for (i in bytes.indices) {
+        if (bytes[i] == 13.toByte() && i + 1 < bytes.size && bytes[i + 1] == 10.toByte()) continue
+        out.write(bytes[i].toInt())
+    }
+    return out.toByteArray()
+}
+
+fun sourceFingerprint(): String {
+    val files = buildList {
+        addAll(project.file("src").walkTopDown().filter { it.isFile }.toList())
+        listOf(
+            project.file("build.gradle.kts"),
+            rootProject.file("build.gradle.kts"),
+            rootProject.file("settings.gradle.kts"),
+            rootProject.file("gradle.properties"),
+            rootProject.file("gradle/libs.versions.toml")
+        ).filter { it.isFile }.forEach { add(it) }
+    }.sortedBy { it.absolutePath }
+    val digest = MessageDigest.getInstance("SHA-256")
+    files.forEach { f ->
+        digest.update(f.absolutePath.toByteArray())
+        digest.update(normalizedBytes(f))
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+val currentFingerprint = sourceFingerprint()
+val storedCount = storedVersion.getProperty("count")?.toIntOrNull() ?: 0
+val sameDay = storedVersion.getProperty("date") == buildDay
+val codeUnchanged = sameDay && storedVersion.getProperty("fingerprint") == currentFingerprint
+val buildSeq = when {
+    codeUnchanged -> storedCount
+    sameDay -> storedCount + 1
+    else -> 1
+}
 val appVersionName = "$buildDay.${String.format(Locale.US, "%03d", buildSeq)}"
 
 fun persistBuildVersion() {
     Properties().apply {
         setProperty("date", buildDay)
         setProperty("count", buildSeq.toString())
+        setProperty("fingerprint", currentFingerprint)
     }.store(versionFile.outputStream(), null)
 }
 
