@@ -78,9 +78,25 @@ class SyncEngine(
     /**
      * 正在同步的空间 ID 集合（含等待 syncMutex 的排队项）。
      * 后台同步（启动/周期/列表页）不经过详情的「立即同步」，UI 靠它反映真实同步状态。
+     * 内部按运行次数引用计数：手动同步与后台 Worker 可能同时跑同一空间，
+     * 只有该空间的所有运行都结束才从集合移除，否则 UI 会在仍有同步写入云端时
+     * 就判定「同步结束」并刷新，拿到的仍是变更前的存储统计。
      */
+    private val syncingRefCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val _syncingSpaceIds = MutableStateFlow<Set<String>>(emptySet())
     val syncingSpaceIds: StateFlow<Set<String>> = _syncingSpaceIds.asStateFlow()
+
+    @Synchronized
+    private fun markSyncing(spaceId: String) {
+        syncingRefCounts.merge(spaceId, 1) { a, b -> a + b }
+        _syncingSpaceIds.value = syncingRefCounts.keys.toSet()
+    }
+
+    @Synchronized
+    private fun unmarkSyncing(spaceId: String) {
+        syncingRefCounts.computeIfPresent(spaceId) { _, count -> if (count <= 1) null else count - 1 }
+        _syncingSpaceIds.value = syncingRefCounts.keys.toSet()
+    }
 
     /** 全量同步的空间进度，供首页圆形按钮显示 1/6、2/6；非全量同步时为 null。 */
     private val _syncAllProgress = MutableStateFlow<SyncAllProgress?>(null)
@@ -371,6 +387,9 @@ class SyncEngine(
                 listOf(scopeSpaceId)
             }
             for (spaceId in targetSpaces) {
+                // 执行队列同样会写云端（上传/删除/改名），必须计入同步中，否则界面会在
+                // 队列任务真正提交前就判定「同步结束」，云端统计停留在变更前的数值。
+                markSyncing(spaceId)
                 beginSession(spaceId)
                 try {
                     repository.recoverRunning(spaceId)
@@ -405,6 +424,7 @@ class SyncEngine(
                     if (taskFailed && result == SyncRunResult.SUCCESS) result = SyncRunResult.FAILURE
                 } finally {
                     endSession(spaceId)
+                    unmarkSyncing(spaceId)
                 }
             }
             return result
@@ -422,7 +442,7 @@ class SyncEngine(
         // 空间未启用同步时一律不执行：WorkManager 兜底任务、旧版排队的请求都按此拦截，
         // 避免用户没开启的空间被后台闯进去扫描或拉取。
         if (!repository.isSyncEnabled(spaceId)) return SyncRunResult.SUCCESS
-        _syncingSpaceIds.update { it + spaceId }
+        markSyncing(spaceId)
         try {
             return syncMutex.withLock {
                 // 会话在拿到同步锁之后才开始：排队等待的空间不会提前弹出进度通知。
@@ -434,7 +454,7 @@ class SyncEngine(
                 }
             }
         } finally {
-            _syncingSpaceIds.update { it - spaceId }
+            unmarkSyncing(spaceId)
         }
     }
 

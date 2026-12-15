@@ -327,6 +327,9 @@ class SpaceDetailViewModel(
     private val _storageStats = MutableStateFlow<StorageStatsUiState?>(null)
     val storageStats: StateFlow<StorageStatsUiState?> = _storageStats.asStateFlow()
 
+    /** 云端统计请求序号：只应用最新一次请求的结果，避免旧响应覆盖同步后的新数据。 */
+    private val storageStatsRequestId = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** 只有主设备可以审批加入申请与管理参与设备。 */
     val canManageMembers: StateFlow<Boolean> = deviceRepository.devices
         .map { list -> list.any { it.isThisDevice && it.isPrimary } }
@@ -361,6 +364,7 @@ class SpaceDetailViewModel(
     init {
         refresh()
         // 同步结束后自动刷新「云端目录」统计，避免停留在同步前的数量与占用。
+        // backgroundSyncing 由 SyncEngine 引用计数维护，重叠运行（手动 + 后台兜底）全部结束才会变 false。
         viewModelScope.launch {
             var synced = false
             combine(syncing, backgroundSyncing) { manual, background -> manual || background }
@@ -555,10 +559,12 @@ class SpaceDetailViewModel(
 
     /** 拉取空间云端存储统计（活动文件 + 回收站占用）。 */
     fun loadStorageStats() {
-        if (_storageStats.value?.loading == true) return
+        // 同一时刻只保留最新一次请求：同步刚结束时可能有一次请求在途，
+        // 旧请求的结果不能覆盖后发起的那次，否则会停留在同步前的统计。
+        val requestId = storageStatsRequestId.incrementAndGet()
         viewModelScope.launch {
             _storageStats.value = StorageStatsUiState(loading = true)
-            _storageStats.value = try {
+            val next = try {
                 val response = apiClient.api.getStorageStats(spaceId)
                 val body = response.body()
                 if (response.isSuccessful && body != null) {
@@ -577,6 +583,7 @@ class SpaceDetailViewModel(
             } catch (e: Exception) {
                 StorageStatsUiState(loading = false, error = e.message ?: "网络异常")
             }
+            if (requestId == storageStatsRequestId.get()) _storageStats.value = next
         }
     }
 
