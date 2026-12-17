@@ -308,10 +308,15 @@ class SyncEngine(
                     return@withLock LocalRebuildResult(error = error)
                 }
                 val total = scannedFiles.size
-                // 视频优先、照片随后；sortedBy 为稳定排序，各组内部保持扫描顺序。
-                val filesToRebuild = scannedFiles.sortedBy { file ->
-                    if (MediaFileFilter.isVideo(file.fileName)) 0 else 1
-                }
+                // 视频优先、照片随后；组内按相对路径排序。
+                // 媒体库的添加时间只精确到秒，同一批文件通常落在同一秒，第三方相册（如微信选图）
+                // 会退回到按插入顺序（媒体库 rowid）展示；而扫描顺序取决于各设备自己的目录项顺序，
+                // 两台设备并不一致。因此必须用跨设备稳定的相对路径排序，保证重新入库的插入顺序一致。
+                val filesToRebuild = scannedFiles.sortedWith(
+                    compareBy<LocalFileIndex> { file ->
+                        if (MediaFileFilter.isVideo(file.fileName)) 0 else 1
+                    }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.relativePath }
+                )
                 // 整批共用「当前所在小时的整点」（例如 17:49 执行即 17:00），用作统一时间；
                 // 相册的「添加时间」由系统入库时刻决定，不在这里设定。
                 val normalizedAt = LocalDateTime.now()
@@ -374,6 +379,9 @@ class SyncEngine(
                         delay(REBUILD_SETTLE_DELAY_MS)
                     }
                 }
+                // 整批结束后清理本次重新入库产生的隐藏副本残留（个别 ROM 会把它再包一层 .trashed-），
+                // 避免相册回收站里出现这批文件。
+                runCatching { folderScanner.deleteReindexBackupTrash(mapping) }
                 // 整批处理结束后统一补扫一次，避免逐文件扫描触发相册连续刷新。
                 runCatching { fileStore.rescanRebuiltFiles(rebuiltDocuments) }
                 LocalRebuildResult(total = total, rebuilt = rebuiltCount, failures = failures)

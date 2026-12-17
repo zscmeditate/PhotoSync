@@ -27,9 +27,14 @@ object MediaFileFilter {
     /** 重新入库的临时文件前缀：点开头，系统媒体库不会收录，相册与文件管理器默认隐藏。 */
     const val REINDEX_HIDDEN_PREFIX = ".photosync-reindex-"
 
+    /** 重新入库时原文件让出原名用的隐藏名前缀：先改名让位，发布新文件后再删除，避免触发系统回收站去重。 */
+    const val REINDEX_BACKUP_PREFIX = ".photosync-orig-"
+
     /** 重新入库临时副本（新旧两种前缀）；扫描时既不能同步，也不应计入本地文件列表。 */
     fun isReindexTemp(name: String): Boolean =
-        name.startsWith(REINDEX_PREFIX) || name.startsWith(REINDEX_HIDDEN_PREFIX)
+        name.startsWith(REINDEX_PREFIX) ||
+            name.startsWith(REINDEX_HIDDEN_PREFIX) ||
+            name.startsWith(REINDEX_BACKUP_PREFIX)
 
     private val videoExtensions = setOf(
         "mp4", "mov", "mkv", "avi", "webm", "3gp", "mpeg", "mpg", "m4v"
@@ -52,15 +57,19 @@ object MediaFileFilter {
         name.startsWith(".photosync-") && name.endsWith(".tmp")
 
     /**
-     * 已删除条目：系统回收站的 `.trashed-*`（MediaStore 删除会产生），
-     * 本应用软删除副本同样使用该前缀；另兼容旧版本的 `.photosync-deleted-*`。
-     * 这些条目都不参与同步。
+     * 系统回收站条目：MediaStore 删除产生的 `.trashed-*`。
+     * 本应用只跳过、绝不生成该前缀（应用自身的删除副本见 [isAppSoftDeleted]）。
      */
-    fun isSystemTrashed(name: String): Boolean {
-        val trimmed = name.trim()
-        return trimmed.startsWith(".trashed-", ignoreCase = true) ||
-            trimmed.startsWith(".photosync-deleted-", ignoreCase = true)
-    }
+    fun isSystemTrashed(name: String): Boolean =
+        name.trim().startsWith(".trashed-", ignoreCase = true)
+
+    /** 应用软删除的本地恢复副本：`.photosync-deleted-<过期秒>-<原名>`（`moveToTrash` 生成，用于本地找回）。 */
+    fun isAppSoftDeleted(name: String): Boolean =
+        name.trim().startsWith(".photosync-deleted-", ignoreCase = true)
+
+    /** 需要从扫描与同步中排除的文件名：系统回收站或应用软删除副本。 */
+    fun isExcludedName(name: String): Boolean =
+        isSystemTrashed(name) || isAppSoftDeleted(name)
 
     /** 系统回收站目录（不同 ROM 大小写不一），整个目录跳过；`.photosync-trash` 为旧版本遗留的恢复区。 */
     fun isSystemTrashDir(name: String): Boolean =
@@ -69,12 +78,12 @@ object MediaFileFilter {
             name.trim() == ".photosync-trash"
 
     /**
-     * 任一段是系统回收站条目或目录时为 true。
+     * 任一段是需要排除的条目（系统回收站/应用软删除）或目录时为 true。
      * 除正常相对路径外，也接受 SAF 文档 ID（如 `primary:Download/.trashed-<ts>-a.mp4`），
      * 因此同时按 '/' 与 ':' 切分，避免前缀检查撞上 `primary:` 而失效。
      */
     fun isSystemTrashPath(path: String): Boolean =
-        path.split('/', ':', '\\').any { isSystemTrashed(it) || isSystemTrashDir(it) }
+        path.split('/', ':', '\\').any { isExcludedName(it) || isSystemTrashDir(it) }
 }
 
 object RemoteDownloadPlanner {
@@ -85,8 +94,8 @@ object RemoteDownloadPlanner {
             throw SyncPlanningException(validation.error ?: "远端文件路径不能为空")
         }
         val normalized = validation.normalized
-        // 系统回收站内容（历史误上传等）不再下载同步。
-        if (normalized.split('/').any { MediaFileFilter.isSystemTrashed(it) || MediaFileFilter.isSystemTrashDir(it) }) {
+        // 系统回收站与应用软删除内容（历史误上传等）不再下载同步。
+        if (normalized.split('/').any { MediaFileFilter.isExcludedName(it) || MediaFileFilter.isSystemTrashDir(it) }) {
             return null
         }
         return mappings.firstOrNull { mapping ->

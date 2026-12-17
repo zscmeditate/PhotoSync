@@ -269,7 +269,7 @@ class SyncRepository(
         newIndex: List<LocalFileIndex>
     ) {
         database.withTransaction {
-            // 系统回收站条目（.trashed-* / .Trash）不再传播删除：
+            // 回收站条目与应用软删除副本（.trashed-* / .photosync-deleted-* / .Trash）不再传播删除：
             // 服务端启动维护会统一软删除并广播 file_deleted 事件，这里跳过以免重复删除。
             // 兜底：即使扫描器漏掉回收站条目，也绝不上传回收站路径；
             // 被误判为「改名为回收站名」的变更按原文件删除处理。

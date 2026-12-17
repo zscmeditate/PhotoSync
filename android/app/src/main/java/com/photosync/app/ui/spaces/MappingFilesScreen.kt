@@ -328,7 +328,7 @@ fun MappingFilesScreen(
         ConfirmBottomSheet(
             title = "清理已删除文件",
             message = buildString {
-                append("本目录下有 ${summary.fileCount} 个已删除的隐藏文件（.trashed- 前缀）")
+                append("本目录下有 ${summary.fileCount} 个可清理的隐藏残留（应用 .photosync-* 副本与系统 .trashed-* 回收站文件）")
                 if (summary.totalBytes > 0) append("，共占用 ${formatFileSize(summary.totalBytes)}")
                 append("。")
                 if (summary.appTrashPresent) {

@@ -21,7 +21,7 @@ data class FolderScanProgress(
     val currentFileName: String
 )
 
-/** 回收站盘点结果：`.trashed-*` 文件，以及旧版应用恢复区 [APP_TRASH_DIR_NAME] 的内容。 */
+/** 回收站盘点结果：应用隐藏文件（`.photosync-*`）与系统回收站条目（`.trashed-*`、`.Trash` 目录内文件），以及旧版应用恢复区 [APP_TRASH_DIR_NAME] 的内容。 */
 data class SystemTrashSummary(
     val fileCount: Int,
     val totalBytes: Long,
@@ -84,6 +84,7 @@ class FolderScanner(private val context: Context) {
                     // 原名仍存在时改名会失败，直接跳过副本即可（下次重新入库会清理）。
                     val originalName = name
                         .removePrefix(MediaFileFilter.REINDEX_HIDDEN_PREFIX)
+                        .removePrefix(MediaFileFilter.REINDEX_BACKUP_PREFIX)
                         .removePrefix(MediaFileFilter.REINDEX_PREFIX)
                     if (originalName.isEmpty() || !document.isFile ||
                         !document.renameTo(originalName)
@@ -137,7 +138,7 @@ class FolderScanner(private val context: Context) {
         files
     }
 
-    /** 盘点映射目录下所有 `.trashed-` 前缀文件与应用恢复区内容，只统计不删除。 */
+    /** 盘点映射目录下所有应用隐藏文件、系统回收站条目与应用恢复区内容，只统计不删除。 */
     suspend fun summarizeSystemTrashed(mapping: LocalFolderMapping): SystemTrashSummary =
         withContext(Dispatchers.IO) {
             val root = openMappingRoot(mapping)
@@ -157,7 +158,7 @@ class FolderScanner(private val context: Context) {
             )
         }
 
-    /** 彻底删除所有 `.trashed-` 前缀文件，并连同应用恢复区目录一起删除。 */
+    /** 彻底删除所有应用隐藏文件、系统回收站条目，并连同应用恢复区目录一起删除。 */
     suspend fun deleteSystemTrashed(mapping: LocalFolderMapping): SystemTrashCleanupResult =
         withContext(Dispatchers.IO) {
             val root = openMappingRoot(mapping)
@@ -196,6 +197,32 @@ class FolderScanner(private val context: Context) {
                 appTrashRemoved = appTrashRemoved
             )
         }
+
+    /**
+     * 清理重新入库留下的隐藏副本残留：原文件让出原名后被删除，个别 ROM 会生成
+     * `.trashed-<ts>-.photosync-orig-<原名>` 形式的回收站条目；这些副本内容与已重新入库的新文件
+     * 完全一致，属可安全删除的中间产物，且点开头不会被媒体库收录，删除后相册回收站不会残留条目。
+     * 仅匹配 [MediaFileFilter.REINDEX_BACKUP_PREFIX]，不触碰用户自己的回收站条目。
+     */
+    suspend fun deleteReindexBackupTrash(mapping: LocalFolderMapping) = withContext(Dispatchers.IO) {
+        val root = openMappingRoot(mapping)
+        suspend fun visit(directory: DocumentFile) {
+            coroutineContext.ensureActive()
+            val children = runCatching { directory.listFiles() }.getOrDefault(emptyArray())
+            for (child in children) {
+                if (child.isDirectory) {
+                    visit(child)
+                    continue
+                }
+                val name = child.name ?: continue
+                val documentId = runCatching { DocumentsContract.getDocumentId(child.uri) }.getOrNull()
+                val isReindexBackup = name.contains(MediaFileFilter.REINDEX_BACKUP_PREFIX) ||
+                    documentId?.contains(MediaFileFilter.REINDEX_BACKUP_PREFIX) == true
+                if (isReindexBackup) deleteDocument(child)
+            }
+        }
+        visit(root)
+    }
 
     /** 映射根目录下的旧版应用恢复区，不存在时为 null。 */
     private fun findAppTrash(root: DocumentFile): DocumentFile? = try {
@@ -246,14 +273,15 @@ class FolderScanner(private val context: Context) {
     }
 
     /**
-     * 递归遍历系统回收站条目（含 `.Trash` 等目录）：名称或 SAF 文档 ID 带 `.trashed-` 前缀
-     * 的文件都会回调，由调用方确认后彻底删除。
+     * 递归遍历目录内的隐藏残留（含 `.Trash` 等系统回收站目录）：
+     * 应用自身生成的 `.photosync-*` 文件、系统回收站的 `.trashed-*` 条目，
+     * 以及系统回收站目录内的所有文件都会回调，由调用方确认后彻底删除。
      */
     private suspend fun walkSystemTrashed(
         root: DocumentFile,
         onFound: (DocumentFile, String) -> Unit
     ) {
-        suspend fun visit(directory: DocumentFile, parentPath: String) {
+        suspend fun visit(directory: DocumentFile, parentPath: String, insideSystemTrash: Boolean) {
             coroutineContext.ensureActive()
             val children = try {
                 directory.listFiles()
@@ -267,22 +295,36 @@ class FolderScanner(private val context: Context) {
                 val name = child.name ?: continue
                 val relativePath = if (parentPath.isEmpty()) name else "$parentPath/$name"
                 if (child.isDirectory) {
-                    visit(child, relativePath)
+                    visit(child, relativePath, insideSystemTrash || isSystemTrashDirectoryName(name))
                     continue
                 }
-                if (isSystemTrashedDocument(child, name)) onFound(child, relativePath)
+                if (insideSystemTrash || isCleanupTarget(child, name)) onFound(child, relativePath)
             }
         }
-        visit(root, "")
+        visit(root, "", false)
     }
 
-    /** 名称或 SAF 文档 ID 命中 `.trashed-` 前缀（MIUI 等 ROM 的展示名不含该前缀）。 */
-    private fun isSystemTrashedDocument(document: DocumentFile, name: String): Boolean {
-        if (MediaFileFilter.isSystemTrashed(name)) return true
+    /** 系统回收站目录（`.Trash` / `.trash`）：目录内的文件无论是否带前缀都视为可清理。 */
+    private fun isSystemTrashDirectoryName(name: String): Boolean {
+        val trimmed = name.trim()
+        return trimmed.equals(".Trash", ignoreCase = true) ||
+            trimmed.equals(".trash", ignoreCase = true)
+    }
+
+    /**
+     * 清理目标：应用自身生成的隐藏文件（`.photosync-*`，含删除副本、重建临时件、下载临时件）
+     * 与系统回收站的 `.trashed-*` 条目；MIUI 等 ROM 的展示名不含前缀，需同时检查 SAF 文档 ID。
+     */
+    private fun isCleanupTarget(document: DocumentFile, name: String): Boolean {
+        if (isAppHiddenArtifact(name) || MediaFileFilter.isSystemTrashed(name)) return true
         val documentId = runCatching { DocumentsContract.getDocumentId(document.uri) }.getOrNull()
         return documentId != null && documentId.split('/', ':', '\\')
-            .any { MediaFileFilter.isSystemTrashed(it) }
+            .any { isAppHiddenArtifact(it) || MediaFileFilter.isSystemTrashed(it) }
     }
+
+    /** 应用产生的隐藏文件：统一的 `.photosync-` 点前缀，另兼容旧版无点前缀的 reindex 副本。 */
+    private fun isAppHiddenArtifact(name: String): Boolean =
+        name.startsWith(APP_HIDDEN_PREFIX) || MediaFileFilter.isReindexTemp(name)
 
     private fun deleteDocument(document: DocumentFile): Boolean {
         val deleted = runCatching { document.delete() }.getOrDefault(false)
@@ -343,5 +385,8 @@ class FolderScanner(private val context: Context) {
 
         /** 旧版本遗留的应用恢复区目录名，扫描时跳过，清理回收站时整体删除。 */
         const val APP_TRASH_DIR_NAME = ".photosync-trash"
+
+        /** 应用自身生成的所有隐藏文件前缀（删除副本、重建临时件、下载临时件）。 */
+        const val APP_HIDDEN_PREFIX = ".photosync-"
     }
 }

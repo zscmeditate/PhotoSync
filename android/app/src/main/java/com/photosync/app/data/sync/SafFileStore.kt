@@ -153,11 +153,11 @@ class SafFileStore(private val context: Context) {
     }
 
     /**
-     * 删除本地文件：先把内容复制成同目录下的系统回收站格式副本
-     * `.trashed-<过期秒>-<原名>`，再让系统彻底删除原文件。
+     * 删除本地文件：先把内容复制成同目录下的应用恢复副本
+     * `.photosync-deleted-<过期秒>-<原名>`，再让系统彻底删除原文件。
      *
      * 与只改名不同：这里对原文件执行真正的删除，系统会收到删除信号并同步到云端；
-     * 副本仅用于本地找回，扫描与同步链路会跳过 `.trashed-` 前缀。
+     * 副本仅用于本地找回，扫描与同步链路会跳过该前缀。
      */
     suspend fun moveToTrash(
         mapping: LocalFolderMapping,
@@ -193,7 +193,7 @@ class SafFileStore(private val context: Context) {
         true
     }
 
-    /** 生成不与同级已有条目冲突的 `.trashed-<过期秒>-<原名>`，重复删除时追加序号。 */
+    /** 生成不与同级已有条目冲突的 `.photosync-deleted-<过期秒>-<原名>`，重复删除时追加序号。 */
     private fun trashedNameFor(src: DocumentFile, expirySeconds: Long, fileName: String): String {
         val parent = runCatching { src.parentFile }.getOrNull()
         var candidate = "$TRASH_NAME_PREFIX$expirySeconds-$fileName"
@@ -295,13 +295,22 @@ class SafFileStore(private val context: Context) {
                 expectedSha256 = expectedSha256
             )
         }
-        setFilesystemLastModified(rebuilt.document, normalizedAt)
+        if (!setFilesystemLastModified(rebuilt.document, normalizedAt)) {
+            throw SafFileException("重新入库后无法写入统一修改时间：$fileName")
+        }
         rebuilt
     }
 
     /**
-     * 通过 MediaStore 待发布行完成重新入库：写入校验通过的内容后删除原文件，再把行改回原名发布。
-     * 返回 null 表示当前目录不支持该路径，调用方应回退到文件级重建；返回前不会留下半成品文件。
+     * 通过 MediaStore 待发布行完成重新入库：写入校验通过的内容后，先把原文件改名为隐藏名让出原名，
+     * 再把待发布行改回原名发布，最后删除让出原名的原文件。
+     *
+     * 不能先删除原文件再发布同名新文件：MIUI 等 ROM 的「删除」只是把文件改名为
+     * `.trashed-<ts>-<原名>` 并保留原逻辑路径，随后发布同名文件会被媒体库去重逻辑拦下，
+     * 导致原名始终不落地；同时被删除的原件还会进入相册回收站。改为删除点开头的隐藏副本后，
+     * 媒体库不收录该副本，回收站里不会再出现这些文件。
+     *
+     * 返回 null 表示当前目录不支持该路径或处理失败，调用方回退到文件级重建；返回前会还原原名。
      */
     private suspend fun reindexViaMediaStore(
         mapping: LocalFolderMapping,
@@ -327,12 +336,14 @@ class SafFileStore(private val context: Context) {
             )
         }.getOrNull() ?: return null
 
-        var sourceRemoved = false
+        val backupName = MediaFileFilter.REINDEX_BACKUP_PREFIX + fileName
+        var sourceRenamed = false
         var published = false
         try {
             val digest = writeVerified(src, pendingUri, expectedSize, expectedSha256)
-            if (!src.delete()) throw SafFileException("删除重新入库前的原文件失败：$fileName")
-            sourceRemoved = true
+            deleteReindexTemp(parent, backupName)
+            if (!src.renameTo(backupName)) throw SafFileException("让出原文件名失败：$fileName")
+            sourceRenamed = true
             val renamed = runCatching {
                 context.contentResolver.update(
                     pendingUri,
@@ -351,12 +362,15 @@ class SafFileStore(private val context: Context) {
                 fileName = fileName
             ) ?: DocumentFile.fromSingleUri(context, pendingUri)
                 ?: throw SafFileException("重新入库后无法读取文件：$fileName")
+            // 新文件已发布可见，最后删除让出原名的隐藏副本；媒体库不收录点开头文件，
+            // 删除它不会在相册回收站留下条目（个别 ROM 生成的 .trashed- 残留由整批收尾统一清理）。
+            findChild(parent, backupName)?.let { runCatching { it.delete() } }
             return ReindexedLocalFile(document, digest)
         } catch (e: CancellationException) {
-            rollbackMediaStore(pendingUri, parent, tempName, fileName, sourceRemoved, published)
+            rollbackReindex(pendingUri, parent, backupName, fileName, sourceRenamed, published)
             throw e
         } catch (e: Exception) {
-            rollbackMediaStore(pendingUri, parent, tempName, fileName, sourceRemoved, published)
+            rollbackReindex(pendingUri, parent, backupName, fileName, sourceRenamed, published)
             return null
         }
     }
@@ -377,27 +391,24 @@ class SafFileStore(private val context: Context) {
     }
 
     /**
-     * MediaStore 路径失败时的收尾：未发布的行直接删除；已写入内容且原文件已删除时先发布，
-     * 再把隐藏名改回原名，保证任何时刻都不会丢文件。返回后由调用方决定是否回退。
+     * 重新入库失败时的收尾：未发布的行直接删除；已让出原名的原文件改回原名，
+     * 保证任何时刻都不会丢文件。返回后由调用方决定是否回退到文件级重建。
      */
-    private fun rollbackMediaStore(
+    private fun rollbackReindex(
         pendingUri: Uri,
         parent: DocumentFile,
-        tempName: String,
+        backupName: String,
         fileName: String,
-        sourceRemoved: Boolean,
+        sourceRenamed: Boolean,
         published: Boolean
     ) {
-        if (published) return
-        if (!sourceRemoved) {
-            // 原文件仍在：待发布行只是本次操作的半成品，直接删除，不对外暴露任何中间状态。
+        if (!published) {
             runCatching { context.contentResolver.delete(pendingUri, null, null) }
-            return
         }
-        // 原文件已删除：先让内容可见，再把隐藏名改回原名，保证任何时刻都不会丢文件。
-        runCatching { publishPending(pendingUri) }
-        findChild(parent, tempName)?.let { hidden ->
-            runCatching { hidden.renameTo(fileName) }
+        if (sourceRenamed) {
+            findChild(parent, backupName)?.let { backup ->
+                runCatching { backup.renameTo(fileName) }
+            }
         }
     }
 
@@ -565,17 +576,32 @@ class SafFileStore(private val context: Context) {
      * 媒体文件在 FUSE 下路径级 setLastModified 可能被拒绝，因此不作为硬失败条件；
      * 尽力尝试物理文件与 DocumentsProvider 两种方式，让媒体库记录的修改时间保持一致。
      */
-    private fun setFilesystemLastModified(document: DocumentFile, normalizedAt: Long) {
+    /**
+     * 写入文件修改时间，成功返回 true。重建的「统一时间」是排序一致性的关键：
+     * 微信等第三方相册会按 date_modified 排序，一旦某个文件的 mtime 没写进去，
+     * 该文件就会被排到别处，导致两台设备顺序不一致。因此这里必须读回校验，
+     * 明确失败的调用方要当作重建失败处理，而不是静默吞掉。
+     */
+    private fun setFilesystemLastModified(document: DocumentFile, normalizedAt: Long): Boolean {
         val file = physicalFile(document)
-        val fileUpdated = runCatching { file?.setLastModified(normalizedAt) == true }.getOrDefault(false)
-        if (!fileUpdated) {
-            runCatching {
-                val values = ContentValues().apply {
-                    put(DocumentsContract.Document.COLUMN_LAST_MODIFIED, normalizedAt)
-                }
-                context.contentResolver.update(document.uri, values, null, null) > 0
+        if (file != null) {
+            val ok = runCatching { file.setLastModified(normalizedAt) }.getOrDefault(false)
+            if (ok) {
+                val readBack = runCatching { file.lastModified() }.getOrNull()
+                // 读回失败无法校验时，信任 setLastModified 的返回；明确读到不一致才判失败。
+                if (readBack == null || readBack == normalizedAt) return true
             }
         }
+        val updated = runCatching {
+            val values = ContentValues().apply {
+                put(DocumentsContract.Document.COLUMN_LAST_MODIFIED, normalizedAt)
+            }
+            context.contentResolver.update(document.uri, values, null, null) > 0
+        }.getOrDefault(false)
+        if (!updated) return false
+        val fileAfter = physicalFile(document) ?: return true
+        val readBack = runCatching { fileAfter.lastModified() }.getOrNull()
+        return readBack == null || readBack == normalizedAt
     }
 
     /** 将 ExternalStorageProvider 的文档 ID 还原为物理路径；其他 Provider 返回 null。 */
@@ -901,13 +927,13 @@ class SafFileStore(private val context: Context) {
         return children.firstOrNull { it.name == name && !isSystemTrashEntry(it) }
     }
 
-    /** 是否为系统回收站条目：同时检查展示名、URI 末段与 SAF 文档 ID，避免前缀被 ROM 隐藏。 */
+    /** 是否为系统回收站或应用软删除条目：同时检查展示名、URI 末段与 SAF 文档 ID，避免前缀被 ROM 隐藏。 */
     private fun isSystemTrashEntry(document: DocumentFile): Boolean {
         val uri = document.uri
         if (MediaFileFilter.isSystemTrashPath(uri.lastPathSegment.orEmpty())) return true
         val documentId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
         if (documentId != null && MediaFileFilter.isSystemTrashPath(documentId)) return true
-        return MediaFileFilter.isSystemTrashed(document.name.orEmpty())
+        return MediaFileFilter.isExcludedName(document.name.orEmpty())
     }
 
     private fun openInput(document: DocumentFile): InputStream {
@@ -989,8 +1015,8 @@ class SafFileStore(private val context: Context) {
         /** 下载进度上报步长：每写入 256KB 更新一次任务进度 */
         const val PROGRESS_REPORT_STEP = 256L * 1024L
 
-        /** 系统回收站格式文件名前缀：`.trashed-<过期秒>-<原名>` */
-        const val TRASH_NAME_PREFIX = ".trashed-"
+        /** 应用软删除本地恢复副本前缀：`.photosync-deleted-<过期秒>-<原名>`（与系统 `.trashed-` 区分） */
+        const val TRASH_NAME_PREFIX = ".photosync-deleted-"
 
         /** 回收站保留期 30 天，仅用于生成前缀中的过期时间（实际清理交给系统或用户） */
         const val TRASH_RETENTION_SECONDS = 30L * 24L * 60L * 60L

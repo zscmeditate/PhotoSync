@@ -91,7 +91,7 @@ class MappingFilesViewModel(
     private val _trashCleanupStage = MutableStateFlow<TrashCleanupStage?>(null)
     val trashCleanupStage: StateFlow<TrashCleanupStage?> = _trashCleanupStage.asStateFlow()
 
-    /** 点击回收站图标：先盘点 `.trashed-` 文件与恢复区数量，都没有则直接提示，否则弹确认。 */
+    /** 点击回收站图标：先盘点应用隐藏文件、系统回收站条目与恢复区数量，都没有则直接提示，否则弹确认。 */
     fun requestTrashCleanup() {
         if (_trashCleanupStage.value != null || _trashCleanupSummary.value != null) return
         viewModelScope.launch {
@@ -111,7 +111,7 @@ class MappingFilesViewModel(
         }
     }
 
-    /** 确认后彻底删除本目录下所有 `.trashed-` 前缀文件，并连同 .photosync-trash 目录一起删除。 */
+    /** 确认后彻底删除本目录下所有应用隐藏文件与系统回收站条目，并连同 .photosync-trash 目录一起删除。 */
     fun confirmTrashCleanup() {
         if (_trashCleanupSummary.value == null) return
         _trashCleanupSummary.value = null
