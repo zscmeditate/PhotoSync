@@ -30,7 +30,8 @@ const changesQuerySchema = z.object({
   sinceRevision: z.string().regex(/^[0-9]+$/).optional().default('0'),
   limit: z.coerce.number().int().min(1).max(500).optional().default(100),
 });
-const relativePathPattern = /^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\s\\]+$/;
+// 只禁反斜杠与控制字符，与 normalizeRemotePath 保持一致；空格等普通字符属合法文件名成分（如「顶部拉住 底部托住.jpg」）。
+const relativePathPattern = /^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\u0000-\u001f\u007f]+$/;
 const operationBodySchema = z.object({
   deviceId: uuidSchema,
   operationId: z.string().min(1).max(128),
